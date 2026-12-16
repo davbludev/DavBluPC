@@ -1,0 +1,494 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using DavBluPC.Core.Configuration;
+using DavBluPC.Core.Models;
+using DavBluPC.Core.Services;
+using DavBluPC.Mcp;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Logging;
+using Xunit;
+using static DavBluPC.Tests.DesktopCall;
+
+namespace DavBluPC.Tests;
+
+public sealed class McpServerTests : IAsyncLifetime
+{
+    private const string SessionHeader = "Mcp-Session-Id";
+    private readonly DavBluPcOptions _options = new();
+    private readonly AgentRegistry _agents = new();
+    private readonly SafetyController _safety = new();
+    private readonly ElementRefStore _refs = new();
+    private readonly FakeDesktopServices _desktop = new();
+    private readonly DavBluMcpServer _server;
+    private readonly WebApplication _app;
+    private HttpClient _client = null!;
+    private int _requestId;
+
+    public McpServerTests()
+    {
+        _server = new DavBluMcpServer(_options, _agents, _safety, new InputCoordinator(_safety, _options),
+            _refs, new ActionLog(_options.MaxAuditEvents), _desktop.Windows, _desktop.Uia,
+            _desktop.Input, _desktop.Capture);
+
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseTestServer();
+        _app = builder.Build();
+        _server.ConfigureApp(_app);
+    }
+
+    public async Task InitializeAsync()
+    {
+        await _app.StartAsync();
+        TestServer host = _app.GetTestServer();
+        _client = host.CreateClient();
+    }
+
+    public async Task DisposeAsync()
+    {
+        _client?.Dispose();
+        await _app.DisposeAsync();
+        await _server.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Health_ReportsCurrentPauseStateAndActiveSessionCount()
+    {
+        await AssertHealthAsync(paused: false, activeAgents: 0);
+        await OpenSessionAsync("Writer");
+        _safety.Pause();
+        await AssertHealthAsync(paused: true, activeAgents: 1);
+    }
+
+    [Theory]
+    [InlineData("Origin", "https://evil.example")]
+    [InlineData("Host", "evil.example")]
+    public async Task Security_RejectsNonLoopbackAuthorities(string header, string value)
+    {
+        using var request = Post(new { jsonrpc = "2.0", id = 1, method = "initialize" });
+        request.Headers.Add(header, value);
+
+        using var response = await _client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(_agents.GetAll());
+    }
+
+    [Theory]
+    [InlineData(null, HttpStatusCode.Unauthorized)]
+    [InlineData("wrong-token", HttpStatusCode.Unauthorized)]
+    [InlineData("test-secret", HttpStatusCode.OK)]
+    public async Task Security_RequiresConfiguredBearerTokenOnlyOnMcp(string? token, HttpStatusCode expected)
+    {
+        _options.AuthToken = "test-secret";
+        await AssertHealthAsync(paused: false, activeAgents: 0);
+        using var request = Post(new { jsonrpc = "2.0", id = 1, method = "ping" });
+        if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        using var response = await _client.SendAsync(request);
+
+        Assert.Equal(expected, response.StatusCode);
+        if (expected == HttpStatusCode.Unauthorized)
+        {
+            Assert.Equal("Bearer", Assert.Single(response.Headers.WwwAuthenticate).Scheme);
+        }
+        else
+        {
+            var body = await ReadJsonAsync(response);
+            Assert.Equal(JsonValueKind.Object, body.GetProperty("result").ValueKind);
+        }
+    }
+
+    [Fact]
+    public async Task Initialize_NegotiatesProtocolAdvertisesToolsAndRegistersTheClient()
+    {
+        var (session, result) = await InitializeClientAsync("Writer");
+
+        Assert.False(string.IsNullOrWhiteSpace(session));
+        Assert.Equal("2025-03-26", result.GetProperty("protocolVersion").GetString());
+        var server = result.GetProperty("serverInfo");
+        Assert.Equal("DavBluPC", server.GetProperty("name").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(server.GetProperty("version").GetString()));
+        var tools = result.GetProperty("capabilities").GetProperty("tools");
+        Assert.False(tools.GetProperty("listChanged").GetBoolean());
+        Assert.Equal("Writer", Assert.Single(_agents.GetAll()).Name);
+    }
+
+    [Fact]
+    public async Task ToolsList_AdvertisesAll28ToolsWithObjectInputSchemas()
+    {
+        string[] expected =
+        [
+            "agent_register", "agent_status", "list_windows", "get_ui_tree", "find_elements", "read_element",
+            "wait_for_window", "wait_for_element", "take_screenshot", "mouse_move", "mouse_click", "mouse_down",
+            "mouse_up", "mouse_drag", "mouse_scroll", "click_element", "type_text", "set_element_value",
+            "press_key", "hotkey", "key_down", "key_up", "clipboard_get", "clipboard_set", "focus_window",
+            "window_action", "move_resize_window", "launch_app"
+        ];
+        var session = await OpenSessionAsync();
+        var (result, _) = await RpcAsync("tools/list", new { }, session);
+        var tools = result.GetProperty("tools").EnumerateArray().ToArray();
+
+        Assert.Equal(expected.Order(StringComparer.Ordinal),
+            tools.Select(t => t.GetProperty("name").GetString()!).Order(StringComparer.Ordinal));
+        Assert.All(tools, tool =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(tool.GetProperty("description").GetString()));
+            var schema = tool.GetProperty("inputSchema");
+            Assert.Equal("object", schema.GetProperty("type").GetString());
+            Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+            var properties = schema.GetProperty("properties");
+            var required = schema.GetProperty("required").EnumerateArray().Select(r => r.GetString()!).ToArray();
+            Assert.Distinct(required);
+            Assert.All(required, name => Assert.True(properties.TryGetProperty(name, out _), name));
+            Assert.All(properties.EnumerateObject(), property => AssertParameterSchema(property.Value));
+        });
+    }
+
+    private static void AssertParameterSchema(JsonElement schema)
+    {
+        var type = schema.GetProperty("type").GetString();
+        Assert.Contains(type, new[] { "string", "integer", "boolean", "array" });
+        if (type == "array") AssertParameterSchema(schema.GetProperty("items"));
+
+        if (schema.TryGetProperty("enum", out var choices))
+        {
+            Assert.Equal("string", type);
+            var values = choices.EnumerateArray().Select(c => c.GetString()).ToArray();
+            Assert.NotEmpty(values);
+            Assert.Distinct(values);
+            if (schema.TryGetProperty("default", out var choice)) Assert.Contains(choice.GetString(), values);
+        }
+
+        if (!schema.TryGetProperty("default", out var fallback)) return;
+        switch (type)
+        {
+            case "string":
+                Assert.Equal(JsonValueKind.String, fallback.ValueKind);
+                break;
+            case "boolean":
+                Assert.True(fallback.ValueKind is JsonValueKind.True or JsonValueKind.False);
+                break;
+            case "integer":
+                var min = schema.TryGetProperty("minimum", out var lower) ? lower.GetInt32() : int.MinValue;
+                var max = schema.TryGetProperty("maximum", out var upper) ? upper.GetInt32() : int.MaxValue;
+                Assert.InRange(fallback.GetInt32(), min, max);
+                break;
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentSessions_RegisterAndCustomizeIndependentAgents()
+    {
+        var sessions = await Task.WhenAll(OpenSessionAsync("Agent A"), OpenSessionAsync("Agent B"));
+        Assert.NotEqual(sessions[0], sessions[1]);
+        var a = Assert.Single(_agents.GetAll(), agent => agent.Name == "Agent A");
+        var b = Assert.Single(_agents.GetAll(), agent => agent.Name == "Agent B");
+        Assert.NotEqual(a.AgentId, b.AgentId);
+        Assert.NotEqual(a.ColorHex, b.ColorHex);
+
+        await Task.WhenAll(
+            RegisterAsync(sessions[0], a.AgentId, "Writer", "#ED1234"),
+            RegisterAsync(sessions[1], b.AgentId, "Reader", "#2345EE"));
+
+        await AssertHealthAsync(paused: false, activeAgents: 2);
+    }
+
+    private async Task RegisterAsync(string session, string agentId, string name, string color)
+    {
+        var content = await CallToolAsync(session, "agent_register", new { name, color });
+        var reply = JsonSerializer.Deserialize<JsonElement>(ReadText(content));
+        Assert.Equal(agentId, reply.GetProperty("agentId").GetString());
+        Assert.Equal(name, reply.GetProperty("name").GetString());
+        Assert.Equal(color, reply.GetProperty("color").GetString());
+        Assert.True(_agents.TryGet(agentId, out var updated));
+        Assert.Equal(name, updated.Name);
+        Assert.Equal(color, updated.ColorHex);
+    }
+
+    [Fact]
+    public async Task GetUiTree_StoresRefsAndAutoClickInvokesWithoutMovingTheHumanCursor()
+    {
+        var session = await OpenSessionAsync();
+        var humanCursor = _desktop.Input.Cursor;
+        var content = await CallToolAsync(session, "get_ui_tree", new { hwnd = 42, max_depth = 4, max_nodes = 50 });
+        var tree = ReadText(content);
+        Assert.Contains("Window \"Editor\"", tree);
+        Assert.Contains("  [e1] Button \"Save\" id=\"save\" [Invoke] (100,200 80x30)", tree);
+        Assert.Contains("  [e2] Edit \"Title\"", tree);
+        var button = Resolve("e1");
+        Assert.Equal(_desktop.Uia.Button.Bounds, button.Bounds);
+        Assert.Equal(_desktop.Uia.Edit.Bounds, Resolve("e2").Bounds);
+
+        var currentBounds = new RectPx(330, 440, 70, 36);
+        _desktop.Uia.BoundsFor = _ => currentBounds;
+        var result = await CallToolAsync(session, "click_element", new { ref_id = "e1", mode = "auto" });
+
+        Assert.Contains("Invoke succeeded", ReadText(result));
+        AssertCalls(new GetUiTree(42, 4, 50, false), new RefreshBounds(button), new InvokeElement(button));
+        Assert.Equal(humanCursor, _desktop.Input.Cursor);
+        AssertClickCursor(currentBounds);
+    }
+
+    [Theory]
+    [InlineData("hardware")]
+    [InlineData("auto")]
+    public async Task ClickElement_HardwareOrFailedInvokeClicksUpdatedBoundsAndRestoresCursor(string mode)
+    {
+        var (session, button) = await OpenWithTargetAsync("e1");
+        var humanCursor = _desktop.Input.Cursor;
+        _desktop.Uia.InvokeResult = new(false, "Invoke", "Unavailable");
+        _desktop.Windows.IsForeground = false;
+        var focusedBounds = new RectPx(280, 80, 100, 60);
+        _desktop.Uia.BoundsFor = target => _desktop.Windows.IsForeground ? focusedBounds : target.Bounds;
+
+        var content = await CallToolAsync(session, "click_element", new { ref_id = "e1", mode });
+
+        Assert.Contains("hardware", ReadText(content));
+        var expected = new List<DesktopCall> { new RefreshBounds(button) };
+        if (mode == "auto") expected.Add(new InvokeElement(button));
+        expected.AddRange([
+            new GetForegroundWindow(), new FocusWindow(button.WindowHandle), new RefreshBounds(button),
+            new ClickMouse(focusedBounds.Center, MouseButtonKind.Left, 1, RestoreCursor: true)
+        ]);
+        Assert.Equal<DesktopCall>(expected, _desktop.Calls);
+        Assert.Equal(humanCursor, _desktop.Input.Cursor);
+        AssertClickCursor(focusedBounds);
+    }
+
+    [Fact]
+    public async Task ClickElement_UiaOnlyReturnsTheFailureWithoutHardwareFallback()
+    {
+        var (session, button) = await OpenWithTargetAsync("e1");
+        _desktop.Uia.InvokeResult = new(false, "Invoke", "Activation failed");
+
+        var error = await CallToolAsync(session, "click_element", new { ref_id = "e1", mode = "uia" },
+            expectError: true);
+
+        Assert.Equal("Activation failed", ReadText(error));
+        AssertCalls(new RefreshBounds(button), new InvokeElement(button));
+    }
+
+    [Fact]
+    public async Task SetElementValue_UsesTheValuePatternWithoutHardwareWhenAvailable()
+    {
+        var (session, edit) = await OpenWithTargetAsync("e2");
+
+        var content = await CallToolAsync(session, "set_element_value", new { ref_id = "e2", value = "new title" });
+
+        Assert.Contains("Value succeeded", ReadText(content));
+        AssertCalls(new RefreshBounds(edit), new SetElementValue(edit, "new title"));
+    }
+
+    [Fact]
+    public async Task SetElementValue_FailedUiaClicksSelectsAllAndTypesInOrder()
+    {
+        var (session, edit) = await OpenWithTargetAsync("e2");
+        _desktop.Uia.SetValueResult = new(false, "Value", "Unavailable");
+        const string value = "New title ✓";
+
+        var content = await CallToolAsync(session, "set_element_value", new { ref_id = "e2", value, mode = "auto" });
+
+        Assert.Contains("hardware", ReadText(content));
+        Assert.Collection(_desktop.Calls,
+            call => Assert.Equal(new RefreshBounds(edit), call),
+            call => Assert.Equal(new SetElementValue(edit, value), call),
+            call => Assert.IsType<GetForegroundWindow>(call),
+            call => Assert.Equal(new RefreshBounds(edit), call),
+            call => Assert.Equal(new ClickMouse(edit.Bounds.Center, MouseButtonKind.Left, 1, RestoreCursor: true), call),
+            call => Assert.Equal(new[] { "ctrl", "a" }, Assert.IsType<Hotkey>(call).Keys),
+            call => Assert.Equal(new TypeText(value, 0), call));
+    }
+
+    [Fact]
+    public async Task TakeScreenshot_ReturnsTheCapturedPngAsAnMcpImage()
+    {
+        var session = await OpenSessionAsync();
+        var content = await CallToolAsync(session, "take_screenshot", new { max_width = 800 });
+
+        var image = Assert.Single(content.EnumerateArray(), block => block.GetProperty("type").GetString() == "image");
+        Assert.Equal("image/png", image.GetProperty("mimeType").GetString());
+        Assert.Equal(_desktop.Capture.Screenshot.PngBytes, image.GetProperty("data").GetBytesFromBase64());
+        AssertCalls(new CaptureFullScreen(800));
+    }
+
+    [Theory]
+    [InlineData("mouse_move", """{"x":1,"y":2}""")]
+    [InlineData("mouse_click", """{"x":1,"y":2}""")]
+    [InlineData("mouse_down", """{"x":1,"y":2}""")]
+    [InlineData("mouse_up", """{"x":1,"y":2}""")]
+    [InlineData("mouse_drag", """{"from_x":1,"from_y":2,"to_x":3,"to_y":4}""")]
+    [InlineData("mouse_scroll", """{"x":1,"y":2,"delta_y":1}""")]
+    [InlineData("click_element", """{"ref_id":"e1","mode":"auto"}""")]
+    [InlineData("set_element_value", """{"ref_id":"e2","value":"title"}""")]
+    [InlineData("type_text", """{"text":"hello"}""")]
+    [InlineData("press_key", """{"key":"enter"}""")]
+    [InlineData("key_down", """{"key":"shift"}""")]
+    [InlineData("key_up", """{"key":"shift"}""")]
+    [InlineData("hotkey", """{"keys":["ctrl","c"]}""")]
+    [InlineData("clipboard_get", "{}")]
+    [InlineData("clipboard_set", """{"text":"hello"}""")]
+    [InlineData("focus_window", """{"hwnd":42}""")]
+    [InlineData("window_action", """{"hwnd":42,"action":"minimize"}""")]
+    [InlineData("move_resize_window", """{"hwnd":42,"x":1,"y":2,"width":300,"height":200}""")]
+    [InlineData("launch_app", """{"file_name":"editor.exe"}""")]
+    public async Task PausedTools_ReturnPauseErrorWithoutAnyDesktopCalls(string tool, string json)
+    {
+        var session = await OpenSessionAsync();
+        await CallToolAsync(session, "get_ui_tree");
+        _desktop.ClearCalls();
+        _safety.Pause();
+
+        var error = await CallToolAsync(session, tool, JsonSerializer.Deserialize<JsonElement>(json), expectError: true);
+
+        Assert.Contains("paused", ReadText(error), StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(_desktop.Calls);
+    }
+
+    [Fact]
+    public async Task DifferentSession_CannotUseAnotherAgentsElementRefs()
+    {
+        var (owner, _) = await OpenWithTargetAsync("e1");
+        var other = await OpenSessionAsync("Other");
+
+        var error = await CallToolAsync(other, "click_element", new { ref_id = "e1" }, expectError: true);
+
+        Assert.Contains("Unknown or expired ref_id", ReadText(error));
+        Assert.Empty(_desktop.Calls);
+        await CallToolAsync(owner, "click_element", new { ref_id = "e1" });
+        Assert.Single(_desktop.Calls.OfType<InvokeElement>());
+    }
+
+    [Fact]
+    public async Task DeleteSession_RemovesOnlyItsAgentCursorAndStoredRefs()
+    {
+        var (session, _) = await OpenWithTargetAsync("e1");
+        await CallToolAsync(session, "click_element", new { ref_id = "e1" });
+        var agent = Assert.Single(_agents.GetAll());
+        Assert.NotNull(agent.HighlightBounds);
+        await OpenSessionAsync("Other");
+        using var request = new HttpRequestMessage(HttpMethod.Delete, "/mcp");
+        request.Headers.Add(SessionHeader, session);
+
+        using var response = await _client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.False(_agents.TryGet(agent.AgentId, out _));
+        Assert.False(_refs.TryResolve(agent.AgentId, "e1", out _));
+        Assert.Equal("Other", Assert.Single(_agents.GetAll()).Name);
+    }
+
+    private async Task AssertHealthAsync(bool paused, int activeAgents)
+    {
+        using var response = await _client.GetAsync("/health");
+        var json = await ReadJsonAsync(response);
+        Assert.Equal("ok", json.GetProperty("status").GetString());
+        Assert.Equal(paused, json.GetProperty("paused").GetBoolean());
+        Assert.Equal(activeAgents, json.GetProperty("activeAgents").GetInt32());
+    }
+
+    private void AssertCalls(params DesktopCall[] expected) => Assert.Equal<DesktopCall>(expected, _desktop.Calls);
+
+    private void AssertClickCursor(RectPx bounds)
+    {
+        var agent = Assert.Single(_agents.GetAll());
+        Assert.Equal((double)bounds.CenterX, agent.TargetX);
+        Assert.Equal((double)bounds.CenterY, agent.TargetY);
+        Assert.Equal(bounds, agent.HighlightBounds);
+        var effect = Assert.IsType<AgentCursorEffect>(agent.LastEffect);
+        Assert.Equal("click", effect.EffectType);
+        Assert.Equal(bounds.Center, effect.Position);
+        Assert.False(agent.IsBusy);
+    }
+
+    private UiElementTarget Resolve(string id)
+    {
+        var agent = Assert.Single(_agents.GetAll());
+        Assert.True(_refs.TryResolve(agent.AgentId, id, out var target), $"Missing ref {id}");
+        return target;
+    }
+
+    private async Task<(string Session, UiElementTarget Target)> OpenWithTargetAsync(string id)
+    {
+        var session = await OpenSessionAsync();
+        await CallToolAsync(session, "get_ui_tree");
+        _desktop.ClearCalls();
+        return (session, Resolve(id));
+    }
+
+    private async Task<string> OpenSessionAsync(string name = "Writer")
+    {
+        var (session, _) = await InitializeClientAsync(name);
+        using var request = Post(new { jsonrpc = "2.0", method = "notifications/initialized" }, session);
+        using var response = await _client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        return session;
+    }
+
+    private async Task<(string Session, JsonElement Result)> InitializeClientAsync(string name)
+    {
+        var (result, session) = await RpcAsync("initialize", new
+        {
+            protocolVersion = "2025-03-26",
+            capabilities = new { },
+            clientInfo = new { name, version = "1.0" }
+        });
+        Assert.False(string.IsNullOrWhiteSpace(session), $"Missing {SessionHeader}");
+        return (session, result);
+    }
+
+    private async Task<JsonElement> CallToolAsync(string session, string name, object? arguments = null,
+        bool expectError = false)
+    {
+        var (result, _) = await RpcAsync("tools/call", new { name, arguments = arguments ?? new { } }, session);
+        Assert.True(result.GetProperty("isError").GetBoolean() == expectError, $"{name} returned {result}");
+        var content = result.GetProperty("content");
+        Assert.NotEmpty(content.EnumerateArray());
+        return content;
+    }
+
+    private static string ReadText(JsonElement content)
+    {
+        var block = Assert.Single(content.EnumerateArray());
+        Assert.Equal("text", block.GetProperty("type").GetString());
+        return Assert.IsType<string>(block.GetProperty("text").GetString());
+    }
+
+    private async Task<(JsonElement Result, string? Session)> RpcAsync(string method, object parameters,
+        string? session = null)
+    {
+        var id = Interlocked.Increment(ref _requestId);
+        using var request = Post(new { jsonrpc = "2.0", id, method, @params = parameters }, session);
+        using var response = await _client.SendAsync(request);
+        var body = await ReadJsonAsync(response);
+        Assert.Equal("2.0", body.GetProperty("jsonrpc").GetString());
+        Assert.Equal(id, body.GetProperty("id").GetInt32());
+        Assert.False(body.TryGetProperty("error", out var error), $"{method} failed with {error}");
+        var created = response.Headers.TryGetValues(SessionHeader, out var values) ? Assert.Single(values) : null;
+        return (body.GetProperty("result"), created);
+    }
+
+    private static HttpRequestMessage Post(object body, string? session = null)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/mcp") { Content = JsonContent.Create(body) };
+        request.Headers.Accept.ParseAdd("application/json, text/event-stream");
+        if (session != null) request.Headers.Add(SessionHeader, session);
+        return request;
+    }
+
+    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        return await response.Content.ReadFromJsonAsync<JsonElement>();
+    }
+}

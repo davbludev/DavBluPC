@@ -1,0 +1,312 @@
+<Window x:Class="DavBluPC.Overlay.UI.StatusWindow"
+        x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DavBluPC"
+        Width="920" Height="760" MinWidth="720" MinHeight="560"
+        WindowStartupLocation="CenterScreen"
+        Background="#111827"
+        Foreground="#F9FAFB"
+        FontFamily="Segoe UI"
+        FontSize="13"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display">
+    <Window.Resources>
+        <SolidColorBrush x:Key="CardBrush" Color="#1F2937" />
+        <SolidColorBrush x:Key="LineBrush" Color="#374151" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#9CA3AF" />
+        <SolidColorBrush x:Key="OkBrush" Color="#34D399" />
+        <SolidColorBrush x:Key="ErrorBrush" Color="#F87171" />
+        <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas</FontFamily>
+
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource CardBrush}" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="16,14" />
+            <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+
+        <Style x:Key="CardTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style x:Key="Muted" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="{StaticResource LineBrush}" />
+            <Setter Property="Foreground" Value="#F9FAFB" />
+            <Setter Property="Padding" Value="12,6" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Chrome"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chrome" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Chrome" Property="Opacity" Value="0.7" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ScrollThumb" TargetType="Thumb">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border Background="#4B5563" CornerRadius="3" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Only vertical scroll bars are used in this window. -->
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="6" />
+            <Setter Property="MinWidth" Value="6" />
+            <Setter Property="Margin" Value="8,0,0,0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Track x:Name="PART_Track" IsDirectionReversed="True">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False" />
+                            </Track.DecreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb Style="{StaticResource ScrollThumb}" />
+                            </Track.Thumb>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False" />
+                            </Track.IncreaseRepeatButton>
+                        </Track>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Rows are read-only, so the selection and hover visuals of ListBoxItem would only be noise. -->
+        <Style x:Key="PlainRow" TargetType="ListBoxItem">
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border Background="Transparent"
+                                Padding="0,5"
+                                BorderBrush="{StaticResource LineBrush}"
+                                BorderThickness="0,0,0,1">
+                            <ContentPresenter />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PlainList" TargetType="ListBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="#F9FAFB" />
+            <Setter Property="ItemContainerStyle" Value="{StaticResource PlainRow}" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="2*" MinHeight="120" />
+            <RowDefinition Height="3*" MinHeight="140" />
+        </Grid.RowDefinitions>
+
+        <DockPanel Margin="2,0,2,16">
+            <Button x:Name="PauseButton"
+                    DockPanel.Dock="Right"
+                    Padding="22,10"
+                    FontSize="14"
+                    FontWeight="SemiBold"
+                    Click="OnPauseClick" />
+            <CheckBox x:Name="AutoStartCheckBox"
+                      DockPanel.Dock="Right"
+                      Margin="0,0,18,0"
+                      VerticalAlignment="Center"
+                      VerticalContentAlignment="Center"
+                      Foreground="#D1D5DB"
+                      Content="Start with Windows"
+                      Click="OnAutoStartClick" />
+            <TextBlock Text="DavBluPC" FontSize="24" FontWeight="Bold" VerticalAlignment="Center" />
+            <Border x:Name="StatusPill"
+                    Margin="14,2,0,0"
+                    Padding="10,3"
+                    CornerRadius="10"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Center">
+                <TextBlock x:Name="StatusText" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+            </Border>
+        </DockPanel>
+
+        <Border Grid.Row="1" Style="{StaticResource Card}">
+            <StackPanel>
+                <DockPanel>
+                    <Button x:Name="CopyConfigButton"
+                            DockPanel.Dock="Right"
+                            VerticalAlignment="Center"
+                            Content="Copy MCP JSON Config"
+                            Click="OnCopyConfigClick" />
+                    <Button x:Name="CopyUrlButton"
+                            DockPanel.Dock="Right"
+                            Margin="0,0,8,0"
+                            VerticalAlignment="Center"
+                            Content="Copy URL"
+                            Click="OnCopyUrlClick" />
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource CardTitle}" Text="MCP Connection" />
+                        <TextBlock x:Name="EndpointText"
+                                   Margin="0,4,0,0"
+                                   FontFamily="{StaticResource MonoFont}"
+                                   Foreground="#93C5FD"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </DockPanel>
+                <TextBlock x:Name="MessageText"
+                           Margin="0,8,0,0"
+                           TextWrapping="Wrap"
+                           Foreground="{StaticResource ErrorBrush}"
+                           Visibility="Collapsed" />
+            </StackPanel>
+        </Border>
+
+        <Border Grid.Row="2" Style="{StaticResource Card}">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+                    <TextBlock Style="{StaticResource CardTitle}" Text="Active Agents" />
+                    <TextBlock x:Name="AgentCountText" Style="{StaticResource Muted}" Margin="8,1,0,0" />
+                </StackPanel>
+                <Grid>
+                    <TextBlock x:Name="NoAgentsText"
+                               Style="{StaticResource Muted}"
+                               HorizontalAlignment="Center"
+                               Text="No agents connected." />
+                    <ListBox x:Name="AgentList" Style="{StaticResource PlainList}">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="20" />
+                                        <ColumnDefinition Width="2*" />
+                                        <ColumnDefinition Width="110" />
+                                        <ColumnDefinition Width="3*" />
+                                        <ColumnDefinition Width="90" />
+                                    </Grid.ColumnDefinitions>
+                                    <Ellipse Width="10" Height="10"
+                                             HorizontalAlignment="Left"
+                                             Fill="{Binding ColorBrush, Mode=OneTime}" />
+                                    <StackPanel Grid.Column="1" Margin="0,0,10,0">
+                                        <TextBlock Text="{Binding Name, Mode=OneTime}"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{Binding AgentId, Mode=OneTime}"
+                                                   ToolTip="{Binding AgentId, Mode=OneTime}"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource MutedBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="2"
+                                               Text="{Binding Position, Mode=OneTime}"
+                                               FontFamily="{StaticResource MonoFont}"
+                                               FontSize="12"
+                                               VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="3"
+                                               Margin="0,0,10,0"
+                                               Text="{Binding Action, Mode=OneTime}"
+                                               VerticalAlignment="Center"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Column="4"
+                                               Style="{StaticResource Muted}"
+                                               HorizontalAlignment="Right"
+                                               Text="{Binding LastSeen, Mode=OneTime}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </DockPanel>
+        </Border>
+
+        <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0">
+            <DockPanel>
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                    <Button DockPanel.Dock="Right" Padding="10,4" Content="Clear Log" Click="OnClearLogClick" />
+                    <TextBlock Style="{StaticResource CardTitle}" Text="Live Action Log" />
+                </DockPanel>
+                <ListBox x:Name="LogList" Style="{StaticResource PlainList}">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="72" />
+                                    <ColumnDefinition Width="120" />
+                                    <ColumnDefinition Width="140" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="50" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Style="{StaticResource Muted}"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="12"
+                                           Text="{Binding Time, Mode=OneTime}" />
+                                <TextBlock Grid.Column="1"
+                                           Margin="0,0,8,0"
+                                           Text="{Binding Agent, Mode=OneTime}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Column="2"
+                                           Margin="0,0,8,0"
+                                           VerticalAlignment="Center"
+                                           FontFamily="{StaticResource MonoFont}"
+                                           FontSize="12"
+                                           Foreground="#93C5FD"
+                                           Text="{Binding Tool, Mode=OneTime}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Column="3"
+                                           Margin="0,0,8,0"
+                                           Text="{Binding Details, Mode=OneTime}"
+                                           ToolTip="{Binding Details, Mode=OneTime}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="ResultText"
+                                           Grid.Column="4"
+                                           HorizontalAlignment="Right"
+                                           FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Text" Value="OK" />
+                                            <Setter Property="Foreground" Value="{StaticResource OkBrush}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Success, Mode=OneTime}" Value="False">
+                                                    <Setter Property="Text" Value="ERROR" />
+                                                    <Setter Property="Foreground" Value="{StaticResource ErrorBrush}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

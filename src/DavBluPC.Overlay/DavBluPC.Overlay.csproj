@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>DavBluPC</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WPF takes its DPI awareness from the manifest; the WinForms API suggested by WFO0003 does not apply here. -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- These implicit usings clash with WPF types (Application, Color, Point, Brush, ...). -->
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DavBluPC.Core\DavBluPC.Core.csproj" />
+    <ProjectReference Include="..\DavBluPC.Windows\DavBluPC.Windows.csproj" />
+    <ProjectReference Include="..\DavBluPC.Mcp\DavBluPC.Mcp.csproj" />
+  </ItemGroup>
+</Project>

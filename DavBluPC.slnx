@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DavBluPC.Core/DavBluPC.Core.csproj" />
+    <Project Path="src/DavBluPC.Mcp/DavBluPC.Mcp.csproj" />
+    <Project Path="src/DavBluPC.Overlay/DavBluPC.Overlay.csproj" />
+    <Project Path="src/DavBluPC.StdioBridge/DavBluPC.StdioBridge.csproj" />
+    <Project Path="src/DavBluPC.Windows/DavBluPC.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DavBluPC.Tests/DavBluPC.Tests.csproj" />
+  </Folder>
+</Solution>
