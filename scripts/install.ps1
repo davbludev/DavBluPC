@@ -87,6 +87,7 @@ if ($CreateStartMenuShortcut) {
     $sc.TargetPath = $exePath
     $sc.Arguments = "--show"
     $sc.WorkingDirectory = $InstallDir
+    $sc.IconLocation = "$exePath,0"
     $sc.Description = "DavBluPC Desktop Automation MCP Server"
     $sc.Save()
     Write-Host "Start Menu shortcut created: $shortcutPath" -ForegroundColor Green
