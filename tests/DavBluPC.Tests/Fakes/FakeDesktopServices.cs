@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using DavBluPC.Core.Interfaces;
 using DavBluPC.Core.Models;
 
@@ -64,6 +65,7 @@ internal abstract record DesktopCall
     public sealed record KeyDown(string Key) : DesktopCall;
     public sealed record KeyUp(string Key) : DesktopCall;
     public sealed record Hotkey(IReadOnlyList<string> Keys) : DesktopCall;
+    public sealed record ReleaseAllHeldInputs : DesktopCall;
     public sealed record GetClipboardText : DesktopCall;
     public sealed record SetClipboardText(string Text) : DesktopCall;
 
@@ -149,6 +151,8 @@ internal sealed class FakeUiAutomationService(ConcurrentQueue<DesktopCall> calls
 
     public ElementActionResult InvokeResult { get; set; } = new(true, "Invoke", "Activated");
     public ElementActionResult SetValueResult { get; set; } = new(true, "Value", "Updated");
+    public static ElementActionResult Unsupported(string pattern) =>
+        new(false, pattern, "Pattern unsupported", ShouldFallbackToHardware: true);
     public Func<UiElementTarget, RectPx?> BoundsFor { get; set; } = target => target.Bounds;
 
     private UiElementTarget Target(UiElementNode node) =>
@@ -231,6 +235,13 @@ internal sealed class FakeInputService(ConcurrentQueue<DesktopCall> calls) : IIn
 {
     public PointPx Cursor { get; set; } = new(7, 11);
     public string? Clipboard { get; set; }
+    public Action<CancellationToken>? DuringInput { get; set; }
+
+    private void CheckCancellation(CancellationToken cancellationToken)
+    {
+        DuringInput?.Invoke(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+    }
 
     public PointPx GetCursorPosition()
     {
@@ -245,8 +256,9 @@ internal sealed class FakeInputService(ConcurrentQueue<DesktopCall> calls) : IIn
     }
 
     public void ClickMouse(int x, int y, MouseButtonKind button = MouseButtonKind.Left, int clickCount = 1,
-        bool restoreCursor = true)
+        bool restoreCursor = true, CancellationToken cancellationToken = default)
     {
+        CheckCancellation(cancellationToken);
         calls.Enqueue(new DesktopCall.ClickMouse(new(x, y), button, clickCount, restoreCursor));
         if (!restoreCursor) Cursor = new(x, y);
     }
@@ -264,8 +276,9 @@ internal sealed class FakeInputService(ConcurrentQueue<DesktopCall> calls) : IIn
     }
 
     public void DragMouse(int fromX, int fromY, int toX, int toY, MouseButtonKind button = MouseButtonKind.Left,
-        int durationMs = 250, bool restoreCursor = true)
+        int durationMs = 250, bool restoreCursor = true, CancellationToken cancellationToken = default)
     {
+        CheckCancellation(cancellationToken);
         calls.Enqueue(new DesktopCall.DragMouse(new(fromX, fromY), new(toX, toY), button, durationMs, restoreCursor));
         if (!restoreCursor) Cursor = new(toX, toY);
     }
@@ -276,13 +289,17 @@ internal sealed class FakeInputService(ConcurrentQueue<DesktopCall> calls) : IIn
         if (!restoreCursor) Cursor = new(x, y);
     }
 
-    public void TypeText(string text, int delayBetweenCharsMs = 0) =>
+    public void TypeText(string text, int delayBetweenCharsMs = 0, CancellationToken cancellationToken = default)
+    {
+        CheckCancellation(cancellationToken);
         calls.Enqueue(new DesktopCall.TypeText(text, delayBetweenCharsMs));
+    }
 
     public void PressKey(string key) => calls.Enqueue(new DesktopCall.PressKey(key));
     public void KeyDown(string key) => calls.Enqueue(new DesktopCall.KeyDown(key));
     public void KeyUp(string key) => calls.Enqueue(new DesktopCall.KeyUp(key));
     public void Hotkey(IReadOnlyList<string> keys) => calls.Enqueue(new DesktopCall.Hotkey(keys.ToArray()));
+    public void ReleaseAllHeldInputs() => calls.Enqueue(new DesktopCall.ReleaseAllHeldInputs());
 
     public string? GetClipboardText()
     {

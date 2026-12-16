@@ -8,8 +8,8 @@ namespace DavBluPC.Overlay.Overlay;
 internal readonly record struct RippleFrame(PointPx Position, double Progress);
 
 /// <summary>
-/// Interpolated on-screen state of one agent's cursor. Coordinates are physical virtual-screen pixels. Only used on the
-/// UI thread.
+/// Interpolated on-screen state of one agent's cursor. Coordinates are physical virtual-screen pixels. Only exists for
+/// agents that have a cursor position, and starts out right there. Only used on the UI thread.
 /// </summary>
 internal sealed class CursorVisualState
 {

@@ -1,8 +1,9 @@
+using DavBluPC.Core.Interfaces;
 using DavBluPC.Core.Services;
 
 namespace DavBluPC.Mcp.Protocol;
 
-public sealed class McpSessionManager(AgentRegistry agents, ElementRefStore refStore)
+public sealed class McpSessionManager(AgentRegistry agents, ElementRefStore refStore, IInputService input)
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<string, string> _sessions = new(StringComparer.Ordinal);
@@ -20,18 +21,12 @@ public sealed class McpSessionManager(AgentRegistry agents, ElementRefStore refS
         return sessionId;
     }
 
-    public string ResolveOrCreateAgentId(string? sessionId, string? explicitAgentId, string? clientName)
+    public string ResolveStatelessAgentId(string? explicitAgentId, string? clientName)
     {
         lock (_gate)
         {
-            if (!string.IsNullOrWhiteSpace(sessionId) && TryGetAgentId(sessionId, out var existing))
-            {
-                return existing;
-            }
-
             // Stateless callers need a stable identity to reuse refs between requests.
             var id = !string.IsNullOrWhiteSpace(explicitAgentId) ? explicitAgentId
-                : !string.IsNullOrWhiteSpace(sessionId) ? Guid.NewGuid().ToString("N")
                 : "stateless:" + clientName;
             if (agents.TryGet(id, out _))
             {
@@ -40,11 +35,6 @@ public sealed class McpSessionManager(AgentRegistry agents, ElementRefStore refS
             else
             {
                 agents.RegisterOrUpdate(id, clientName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(sessionId))
-            {
-                _sessions[sessionId] = id;
             }
 
             return id;
@@ -70,11 +60,10 @@ public sealed class McpSessionManager(AgentRegistry agents, ElementRefStore refS
     {
         lock (_gate)
         {
-            if (_sessions.Remove(sessionId, out var id))
-            {
-                RemoveAgent(id);
-            }
+            if (!_sessions.Remove(sessionId, out var id)) return;
+            RemoveAgent(id);
         }
+        input.ReleaseAllHeldInputs();
     }
 
     private void RemoveAgent(string id)

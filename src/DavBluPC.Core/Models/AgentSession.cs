@@ -25,4 +25,5 @@ public sealed record AgentState(
     DateTimeOffset ConnectedAtUtc,
     DateTimeOffset LastActivityUtc,
     bool IsBusy,
-    AgentCursorEffect? LastEffect);
+    AgentCursorEffect? LastEffect,
+    bool HasCursorPosition = true);

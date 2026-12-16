@@ -23,8 +23,14 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
     // UIA_E_TIMEOUT. Depending on the call, .NET surfaces it as COMException or TimeoutException.
     private const int TimeoutHResult = unchecked((int)0x80131505);
 
-    // Some applications only return from an action after the modal dialog it opened is closed again. UI Automation itself
-    // gives up after 20 seconds, which is too long to keep the caller waiting.
+    // UIA_E_ELEMENTNOTAVAILABLE
+    private const int ElementGoneHResult = unchecked((int)0x80040201);
+
+    // By default, UI Automation waits up to 20 seconds for a hung application.
+    private const uint ConnectionTimeoutMs = 3000;
+    private const uint TransactionTimeoutMs = 4000;
+
+    // Some applications only return from an action after the modal dialog it opened is closed again.
     private static readonly TimeSpan ActionTimeout = TimeSpan.FromSeconds(3);
 
     private readonly IWindowService _windowService;
@@ -57,7 +63,7 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
             var capturedAt = DateTimeOffset.UtcNow;
             var cache = CreateElementCache();
             var walk = new TreeWalk(Automation.ControlViewWalker, cache, "e", maxDepth, maxNodes, includeOffscreen);
-            var root = walk.Visit(GetWindowElement(window.Handle, cache), window.Handle);
+            var root = walk.Run(GetWindowElement(window.Handle, cache), window.Handle);
             return (
                 new UiTreeSnapshot(window, root, walk.Targets.Count, walk.Truncated, capturedAt),
                 (IReadOnlyList<UiElementTarget>)walk.Targets);
@@ -188,8 +194,9 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
     }
 
     public ElementActionResult InvokeElement(UiElementTarget target) =>
-        Act<IUIAutomationInvokePattern>(target, "uia_invoke", UIA_PatternIds.UIA_InvokePatternId, pattern =>
+        Act<IUIAutomationInvokePattern>(target, "uia_invoke", UIA_PatternIds.UIA_InvokePatternId, (pattern, delivery) =>
         {
+            delivery.Begin();
             pattern.Invoke();
             return (true, "Element invoked.");
         });
@@ -198,13 +205,14 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
     {
         ArgumentNullException.ThrowIfNull(value);
 
-        return Act<IUIAutomationValuePattern>(target, "uia_value", UIA_PatternIds.UIA_ValuePatternId, pattern =>
+        return Act<IUIAutomationValuePattern>(target, "uia_value", UIA_PatternIds.UIA_ValuePatternId, (pattern, delivery) =>
         {
             if (pattern.CurrentIsReadOnly != 0)
             {
                 return (false, "The element is read-only.");
             }
 
+            delivery.Begin();
             pattern.SetValue(value);
 
             // Controls may normalize or reject text without reporting an error. Password fields cannot be read back.
@@ -216,36 +224,43 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
     }
 
     public ElementActionResult ToggleElement(UiElementTarget target) =>
-        Act<IUIAutomationTogglePattern>(target, "uia_toggle", UIA_PatternIds.UIA_TogglePatternId, pattern =>
+        Act<IUIAutomationTogglePattern>(target, "uia_toggle", UIA_PatternIds.UIA_TogglePatternId, (pattern, delivery) =>
         {
+            delivery.Begin();
             pattern.Toggle();
-            var state = pattern.CurrentToggleState switch
+
+            // The control may be recreated by now. That must not look like a failure, or callers would toggle it back.
+            return (true, TryUia<ToggleState?>(() => pattern.CurrentToggleState) switch
             {
-                ToggleState.ToggleState_On => "on",
-                ToggleState.ToggleState_Off => "off",
-                _ => "indeterminate",
-            };
-            return (true, $"Element toggled; it is now {state}.");
+                ToggleState.ToggleState_On => "Element toggled; it is now on.",
+                ToggleState.ToggleState_Off => "Element toggled; it is now off.",
+                ToggleState.ToggleState_Indeterminate => "Element toggled; it is now indeterminate.",
+                _ => "Element toggled. Its new state could not be read.",
+            });
         });
 
     public ElementActionResult SelectElement(UiElementTarget target) =>
-        Act<IUIAutomationSelectionItemPattern>(target, "uia_select", UIA_PatternIds.UIA_SelectionItemPatternId, pattern =>
+        Act<IUIAutomationSelectionItemPattern>(target, "uia_select", UIA_PatternIds.UIA_SelectionItemPatternId, (pattern, delivery) =>
         {
+            delivery.Begin();
             pattern.Select();
             return (true, "Element selected.");
         });
 
-    public ElementActionResult ExpandCollapseElement(UiElementTarget target, bool expand) =>
-        Act<IUIAutomationExpandCollapsePattern>(
+    public ElementActionResult ExpandCollapseElement(UiElementTarget target, bool expand)
+    {
+        var isLeaf = false;
+        var result = Act<IUIAutomationExpandCollapsePattern>(
             target,
             "uia_expand_collapse",
             UIA_PatternIds.UIA_ExpandCollapsePatternId,
-            pattern =>
+            (pattern, delivery) =>
             {
                 var description = expand ? "expanded" : "collapsed";
                 switch (pattern.CurrentExpandCollapseState)
                 {
                     case ExpandCollapseState.ExpandCollapseState_LeafNode:
+                        isLeaf = true;
                         return (false, "The element has nothing to expand or collapse.");
 
                     case ExpandCollapseState.ExpandCollapseState_Expanded when expand:
@@ -253,6 +268,7 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
                         return (true, $"Element was already {description}.");
                 }
 
+                delivery.Begin();
                 if (expand)
                 {
                     pattern.Expand();
@@ -264,6 +280,10 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
 
                 return (true, $"Element {description}.");
             });
+
+        // A leaf has the pattern without supporting it in effect, and nothing was attempted.
+        return isLeaf ? result with { ShouldFallbackToHardware = true } : result;
+    }
 
     /// <param name="target">The scrollable element.</param>
     /// <param name="direction"><c>up</c>, <c>down</c>, <c>left</c> or <c>right</c>.</param>
@@ -290,15 +310,16 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
             return new ElementActionResult(false, Method, $"The amount must be above 0 and at most {MaxScrollPages} pages.");
         }
 
-        return Act<IUIAutomationScrollPattern>(target, Method, UIA_PatternIds.UIA_ScrollPatternId, pattern =>
+        return Act<IUIAutomationScrollPattern>(target, Method, UIA_PatternIds.UIA_ScrollPatternId, (pattern, delivery) =>
         {
             if ((vertical ? pattern.CurrentVerticallyScrollable : pattern.CurrentHorizontallyScrollable) == 0)
             {
                 return (false, $"The element cannot be scrolled {(vertical ? "vertically" : "horizontally")}.");
             }
 
-            double GetPosition() =>
-                vertical ? pattern.CurrentVerticalScrollPercent : pattern.CurrentHorizontalScrollPercent;
+            // Only informative, so failing to read it must not make callers scroll again.
+            double? GetPosition() => TryUia<double?>(() =>
+                vertical ? pattern.CurrentVerticalScrollPercent : pattern.CurrentHorizontalScrollPercent);
 
             void Scroll(ScrollAmount step, int count)
             {
@@ -318,14 +339,17 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
                 smallSteps = 1;
             }
 
+            delivery.Begin();
             Scroll(forward ? ScrollAmount.ScrollAmount_LargeIncrement : ScrollAmount.ScrollAmount_LargeDecrement, pages);
             Scroll(
                 forward ? ScrollAmount.ScrollAmount_SmallIncrement : ScrollAmount.ScrollAmount_SmallDecrement,
                 smallSteps);
 
-            return (true, string.Create(
-                CultureInfo.InvariantCulture,
-                $"Scrolled {direction}; position changed from {before:0.#}% to {GetPosition():0.#}%."));
+            return (true, before is { } from && GetPosition() is { } to
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Scrolled {direction}; position changed from {from:0.#}% to {to:0.#}%.")
+                : $"Scrolled {direction}. The change in position could not be read.");
         });
     }
 
@@ -337,14 +361,28 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
 
     private static IUIAutomation CreateAutomation()
     {
+        IUIAutomation automation;
         try
         {
-            return new CUIAutomation8();
+            automation = new CUIAutomation8();
         }
         catch (COMException)
         {
             return new CUIAutomation();
         }
+
+        try
+        {
+            var configurable = (IUIAutomation2)automation;
+            configurable.ConnectionTimeout = ConnectionTimeoutMs;
+            configurable.TransactionTimeout = TransactionTimeoutMs;
+        }
+        catch (Exception ex) when (IsUiaFailure(ex))
+        {
+            // Everything works with the default timeouts as well, only hung applications take longer to detect.
+        }
+
+        return automation;
     }
 
     private static T RunInMta<T>(Func<T> action) =>
@@ -528,12 +566,16 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
         return null;
     }
 
-    /// <summary>Resolves the target and runs <paramref name="action"/> with the given control pattern.</summary>
+    /// <summary>
+    /// Resolves the target and runs <paramref name="action"/> with the given control pattern. The action must call
+    /// <see cref="ActionDelivery.Begin"/> right before it changes anything. Falling back to hardware input is only
+    /// suggested if the element lacks the pattern, as any other failure would make that useless or repeat the action.
+    /// </summary>
     private ElementActionResult Act<TPattern>(
         UiElementTarget target,
         string method,
         int patternId,
-        Func<TPattern, (bool Success, string Message)> action)
+        Func<TPattern, ActionDelivery, (bool Success, string Message)> action)
         where TPattern : class
     {
         ArgumentNullException.ThrowIfNull(target);
@@ -542,10 +584,13 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
         {
             if (ResolveElement(target) is not { } element)
             {
-                return new ElementActionResult(false, method, "The element no longer exists. Take a new snapshot.");
+                return new ElementActionResult(false, method, Win32Api.IsHungAppWindow((nint)target.WindowHandle)
+                    ? "The application is not responding. The action was not performed."
+                    : "The element no longer exists. Take a new snapshot.");
             }
 
             var bounds = TryGetBounds(element);
+            var delivery = new ActionDelivery();
             try
             {
                 if (element.CurrentIsEnabled == 0)
@@ -555,13 +600,18 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
 
                 if (element.GetCurrentPattern(patternId) is not TPattern pattern)
                 {
-                    return new ElementActionResult(false, method, "The element does not support this action.", bounds);
+                    return new ElementActionResult(
+                        false,
+                        method,
+                        "Element does not support this action through UI Automation.",
+                        bounds,
+                        ShouldFallbackToHardware: true);
                 }
 
-                var task = Task.Run(() => action(pattern));
+                var task = Task.Run(() => action(pattern, delivery));
                 if (Task.WaitAny([task], ActionTimeout) < 0)
                 {
-                    return StillBusy();
+                    return TimedOut();
                 }
 
                 var (success, message) = task.GetAwaiter().GetResult();
@@ -571,22 +621,60 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
             }
             catch (Exception ex) when (ex.HResult == TimeoutHResult)
             {
-                return StillBusy();
+                return TimedOut();
+            }
+            catch (Exception ex) when (ex.HResult == ElementGoneHResult)
+            {
+                return new ElementActionResult(
+                    false,
+                    method,
+                    delivery.TryAbandon()
+                        ? "The element no longer exists. Take a new snapshot."
+                        : "The element disappeared during the action, which may have worked. Verify the result.",
+                    bounds);
             }
             catch (Exception ex) when (IsUiaFailure(ex))
             {
                 return new ElementActionResult(false, method, $"UI Automation error: {ex.Message}", bounds);
             }
 
-            // The application responded until the action was delivered, so it is most likely busy handling it, e.g. by
+            // An application that responded until the action was delivered is most likely busy handling it, e.g. by
             // showing a modal dialog. Reporting a failure would make callers repeat the action by other means.
-            ElementActionResult StillBusy() => new(
-                true,
-                method,
-                "The action was delivered, but the application is still handling it. It may be showing a dialog. Verify the "
-                    + "result.",
-                bounds);
+            ElementActionResult TimedOut() => delivery.TryAbandon()
+                ? new ElementActionResult(
+                    false, method, "The application is not responding. The action was not performed.", bounds)
+                : new ElementActionResult(
+                    true,
+                    method,
+                    "The action was delivered, but the application is still handling it. It may be showing a dialog. "
+                        + "Verify the result.",
+                    bounds);
         });
+    }
+
+    /// <summary>
+    /// Settles whether an action was started before its caller stopped waiting, so that an action reported as not
+    /// performed cannot still happen later.
+    /// </summary>
+    private sealed class ActionDelivery
+    {
+        private const int Pending = 0;
+        private const int Begun = 1;
+        private const int Abandoned = 2;
+
+        private int _state = Pending;
+
+        /// <exception cref="TimeoutException">The caller has given up already.</exception>
+        public void Begin()
+        {
+            if (Interlocked.CompareExchange(ref _state, Begun, Pending) == Abandoned)
+            {
+                throw new TimeoutException();
+            }
+        }
+
+        /// <summary>Prevents the action from starting. Returns false if it has started already.</summary>
+        public bool TryAbandon() => Interlocked.CompareExchange(ref _state, Abandoned, Pending) != Begun;
     }
 
     /// <summary>Converts cached UI Automation elements to models.</summary>
@@ -620,9 +708,6 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
             UIA_PropertyIds.UIA_SelectionItemIsSelectedPropertyId,
             .. Patterns.Select(p => p.PropertyId),
         ];
-
-        public static bool IsOffscreen(IUIAutomationElement element) =>
-            Get(element, UIA_PropertyIds.UIA_IsOffscreenPropertyId) is true;
 
         /// <param name="element">An element with cached <see cref="Properties"/>.</param>
         /// <param name="refId">The ref to assign.</param>
@@ -664,7 +749,7 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
                 value,
                 bounds,
                 IsEnabled: Get(element, UIA_PropertyIds.UIA_IsEnabledPropertyId) is true,
-                IsOffscreen: IsOffscreen(element),
+                IsOffscreen: Get(element, UIA_PropertyIds.UIA_IsOffscreenPropertyId) is true,
                 IsFocused: Get(element, UIA_PropertyIds.UIA_HasKeyboardFocusPropertyId) is true,
                 isToggled,
                 isSelected,
@@ -686,7 +771,10 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
             TryUia(() => element.GetCachedPropertyValue(propertyId));
     }
 
-    /// <summary>Walks an element tree in depth-first order, assigning sequential refs.</summary>
+    /// <summary>
+    /// Walks an element tree in depth-first order, assigning sequential refs. Elements that are left out are replaced by
+    /// their children, which then count as children of the nearest element that is included.
+    /// </summary>
     private sealed class TreeWalk(
         IUIAutomationTreeWalker walker,
         IUIAutomationCacheRequest cache,
@@ -695,48 +783,113 @@ public sealed class WindowsUiAutomationService : IUiAutomationService
         int maxNodes,
         bool includeOffscreen)
     {
-        // Skipped elements cost a call each as well, so bound them too: lists can have thousands of offscreen items.
+        // Left out elements do not count towards maxDepth, so limit by how much the real depth can exceed it.
+        private const int MaxExtraRawDepth = 40;
+
+        // Left out elements cost a call each as well, so bound them too: lists can have thousands of offscreen items.
         private readonly long _maxVisited = Math.Max(2000, maxNodes * 10L);
+        private readonly long _maxRawDepth = (long)maxDepth + MaxExtraRawDepth;
         private long _visited;
+        private long _windowHandle;
 
         public List<UiElementTarget> Targets { get; } = [];
 
         /// <summary>Whether elements are missing because of a limit or because they could not be read.</summary>
         public bool Truncated { get; private set; }
 
-        public UiElementNode Visit(IUIAutomationElement element, long windowHandle, int depth = 0)
+        /// <summary>Walks the tree below the given element, which itself is always included.</summary>
+        public UiElementNode Run(IUIAutomationElement root, long windowHandle)
         {
-            var children = new List<UiElementNode>();
-            var (node, target) = ElementReader.Read(element, $"{refPrefix}{Targets.Count + 1}", windowHandle, children);
+            _windowHandle = windowHandle;
+            var (node, target, children) = Read(root);
             Targets.Add(target);
+            VisitChildren(root, children, depth: 0, rawDepth: 0);
+            return node;
+        }
 
+        private void VisitChildren(IUIAutomationElement parent, List<UiElementNode> siblings, int depth, int rawDepth)
+        {
             if (depth >= maxDepth)
             {
                 // Only look for children while the answer still matters.
-                Truncated = Truncated || Next(() => walker.GetFirstChildElement(element)) is not null;
-                return node;
+                Truncated = Truncated || Next(() => walker.GetFirstChildElement(parent)) is not null;
+                return;
             }
 
-            var child = Next(() => walker.GetFirstChildElementBuildCache(element, cache));
+            VisitSiblings(GetFirstChild(parent), siblings, depth, rawDepth);
+        }
+
+        /// <summary>Adds <paramref name="child"/> and the elements after it to <paramref name="siblings"/>.</summary>
+        private void VisitSiblings(IUIAutomationElement? child, List<UiElementNode> siblings, int depth, int rawDepth)
+        {
             while (child is not null)
             {
-                if (Targets.Count >= maxNodes || ++_visited > _maxVisited)
+                if (rawDepth >= _maxRawDepth || Targets.Count >= maxNodes || ++_visited > _maxVisited)
                 {
                     Truncated = true;
-                    break;
+                    return;
                 }
 
-                if (includeOffscreen || !ElementReader.IsOffscreen(child))
+                var (node, target, children) = Read(child);
+                if (!includeOffscreen && node.IsOffscreen)
                 {
-                    children.Add(Visit(child, windowHandle, depth + 1));
+                    if (MayHaveVisibleChildren(node))
+                    {
+                        VisitSiblings(GetFirstChild(child), siblings, depth, rawDepth + 1);
+                    }
+                }
+                else if (IsEmptyWrapper(node)
+                    && GetFirstChild(child) is var grandchild
+                    && (grandchild is not null || !node.Patterns.Contains("Text")))
+                {
+                    VisitSiblings(grandchild, siblings, depth, rawDepth + 1);
+                }
+                else
+                {
+                    Targets.Add(target);
+                    siblings.Add(node);
+                    VisitChildren(child, children, depth + 1, rawDepth + 1);
                 }
 
                 var current = child;
                 child = Next(() => walker.GetNextSiblingElementBuildCache(current, cache));
             }
-
-            return node;
         }
+
+        private (UiElementNode Node, UiElementTarget Target, List<UiElementNode> Children) Read(
+            IUIAutomationElement element)
+        {
+            var children = new List<UiElementNode>();
+            var (node, target) =
+                ElementReader.Read(element, $"{refPrefix}{Targets.Count + 1}", _windowHandle, children);
+            return (node, target, children);
+        }
+
+        /// <summary>
+        /// Whether the element only exists for layout. Browser-based applications nest dozens of these. One that has
+        /// text but no children is kept by the caller, as it is the only way to read that text.
+        /// </summary>
+        private static bool IsEmptyWrapper(UiElementNode node) =>
+            node.ControlType is "Pane" or "Group" or "Custom"
+            && string.IsNullOrWhiteSpace(node.Name)
+            && string.IsNullOrWhiteSpace(node.AutomationId)
+            && string.IsNullOrEmpty(node.Value)
+            && !node.IsFocused
+            && node.Patterns.All(p => p == "Text");
+
+        /// <summary>
+        /// Containers can be reported as offscreen although some of their content is visible, e.g. the scrolled out parent
+        /// of a tree item. Simple elements and list items contain their content, so do not spend calls on those unless
+        /// they have no area of their own.
+        /// </summary>
+        private static bool MayHaveVisibleChildren(UiElementNode node) =>
+            node.Bounds.IsEmpty
+            || node.ControlType is not ("Button" or "CheckBox" or "Edit" or "Hyperlink" or "Image" or "ListItem"
+                or "ProgressBar" or "RadioButton" or "ScrollBar" or "Slider" or "Spinner" or "Text" or "ToolTip"
+                or "Thumb" or "DataItem" or "SplitButton" or "HeaderItem" or "Separator");
+
+        private IUIAutomationElement? GetFirstChild(IUIAutomationElement element) =>
+            Next(() => walker.GetFirstChildElementBuildCache(element, cache));
 
         private IUIAutomationElement? Next(Func<IUIAutomationElement?> move)
         {

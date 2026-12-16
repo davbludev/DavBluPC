@@ -16,10 +16,10 @@ internal sealed class TypeTextTool(DesktopInput desktop) : IMcpTool
     {
         var text = arguments.RequiredString("text", allowEmpty: true);
         var delay = arguments.GetInt("delay_ms", 0, min: 0);
-        return desktop.RunAsync(context, () =>
+        return desktop.RunAsync(context, active =>
         {
-            desktop.Badge(context, "typing...");
-            desktop.Hardware.TypeText(text, delay);
+            desktop.Badge(active, "typing...");
+            desktop.Hardware.TypeText(text, delay, active.CancellationToken);
         }, "Text typed.");
     }
 }
@@ -27,7 +27,7 @@ internal sealed class TypeTextTool(DesktopInput desktop) : IMcpTool
 internal sealed class SetElementValueTool(DesktopInput desktop) : IMcpTool
 {
     public McpToolDefinition Definition { get; } = Define("set_element_value",
-        "Set a UI element value directly using UI Automation. Auto falls back to clicking and typing. " +
+        "Set a UI element value using UI Automation. Auto clicks and types if the pattern is unsupported. " +
         "For hardware input, clear_first selects existing text before typing.",
         Str("ref_id"), Str("value"), Bool("clear_first", true), Choice("mode", "auto", "auto", "uia", "hardware"));
 
@@ -37,19 +37,20 @@ internal sealed class SetElementValueTool(DesktopInput desktop) : IMcpTool
         var clear = arguments.GetBool("clear_first", true);
         return desktop.OnElementAsync(arguments, context, "set value",
             target => desktop.Uia.SetElementValue(target, value),
-            point =>
+            (point, active) =>
             {
-                desktop.Hardware.ClickMouse(point.X, point.Y, restoreCursor: desktop.Restore);
+                desktop.Hardware.ClickMouse(point.X, point.Y, restoreCursor: desktop.Restore,
+                    cancellationToken: active.CancellationToken);
                 if (clear)
                 {
-                    desktop.Check(context);
+                    desktop.Check(active);
                     desktop.Hardware.Hotkey(["ctrl", "a"]);
                 }
 
-                desktop.Check(context);
-                desktop.Badge(context, "typing...");
+                desktop.Badge(active, "typing...");
+                desktop.Check(active);
                 if (clear && value.Length == 0) desktop.Hardware.PressKey("backspace");
-                else desktop.Hardware.TypeText(value);
+                else desktop.Hardware.TypeText(value, cancellationToken: active.CancellationToken);
             }, ripple: false);
     }
 }

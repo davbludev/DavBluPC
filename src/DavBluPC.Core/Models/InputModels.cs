@@ -10,4 +10,5 @@ public sealed record ElementActionResult(
     bool Success,
     string MethodUsed,
     string Message,
-    RectPx? TargetBounds = null);
+    RectPx? TargetBounds = null,
+    bool ShouldFallbackToHardware = false);

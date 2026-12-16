@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.ServerSentEvents;
 using System.Text;
@@ -15,9 +16,17 @@ internal sealed class HttpBridge : IDisposable
     private const int ParseErrorCode = -32700;
     private const int TransportErrorCode = -32000;
 
-    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan CloseSessionTimeout = TimeSpan.FromSeconds(1.5);
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    // DeepEquals compares decoded strings ordinally and numbers by value, preserving the ID type.
+    private static readonly IEqualityComparer<JsonElement> IdComparer = EqualityComparer<JsonElement>.Create(
+        JsonElement.DeepEquals, id => id.ValueKind switch
+        {
+            JsonValueKind.String => StringComparer.Ordinal.GetHashCode(id.GetString()!),
+            JsonValueKind.Number => id.GetDouble().GetHashCode(),
+            _ => (int)id.ValueKind
+        });
 
     private readonly Uri _endpoint;
     private readonly HttpClient _http;
@@ -92,7 +101,7 @@ internal sealed class HttpBridge : IDisposable
         }
         catch (JsonException ex)
         {
-            await WriteErrorAsync("null", ParseErrorCode, $"Parse error: {ex.Message}", stop.Token).ConfigureAwait(false);
+            await WriteErrorAsync(null, ParseErrorCode, $"Parse error: {ex.Message}", stop.Token).ConfigureAwait(false);
             return;
         }
 
@@ -118,7 +127,7 @@ internal sealed class HttpBridge : IDisposable
     private async Task ForwardAsync(string line, Message message, CancellationTokenSource stop)
     {
         // Every request must be answered exactly once, otherwise the client would wait forever.
-        var unanswered = new HashSet<string>(message.RequestIds, StringComparer.Ordinal);
+        var unanswered = new HashSet<JsonElement>(message.RequestIds, IdComparer);
         string failure;
 
         try
@@ -130,6 +139,10 @@ internal sealed class HttpBridge : IDisposable
             catch (HttpRequestException ex)
             {
                 failure = $"DavBluPC is not reachable at {_endpoint}: {ex.Message}";
+            }
+            catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+            {
+                failure = $"The HTTP request to {_endpoint} timed out.";
             }
             catch (JsonException ex)
             {
@@ -147,7 +160,7 @@ internal sealed class HttpBridge : IDisposable
                 await WriteErrorAsync(id, TransportErrorCode, text, stop.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
             // The bridge is shutting down.
         }
@@ -159,7 +172,7 @@ internal sealed class HttpBridge : IDisposable
     }
 
     /// <summary>Posts one message and relays the replies. Returns a failure description, or an empty string on success.</summary>
-    private async Task<string> PostAsync(string line, Message message, HashSet<string> unanswered, CancellationToken ct)
+    private async Task<string> PostAsync(string line, Message message, HashSet<JsonElement> unanswered, CancellationToken ct)
     {
         using var request = CreateRequest(HttpMethod.Post);
         request.Content = new StringContent(line, Utf8NoBom, new MediaTypeHeaderValue("application/json"));
@@ -169,7 +182,11 @@ internal sealed class HttpBridge : IDisposable
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
             .ConfigureAwait(false);
 
-        if (response.Headers.TryGetValues(SessionHeader, out var sessionIds) && sessionIds.FirstOrDefault() is { } sessionId)
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            _sessionId = null;
+        }
+        else if (response.Headers.TryGetValues(SessionHeader, out var sessionIds) && sessionIds.FirstOrDefault() is { } sessionId)
         {
             _sessionId = sessionId;
         }
@@ -201,7 +218,7 @@ internal sealed class HttpBridge : IDisposable
         return string.Empty;
     }
 
-    private async Task RelayAsync(string json, Message request, HashSet<string> unanswered, CancellationToken ct)
+    private async Task RelayAsync(string json, Message request, HashSet<JsonElement> unanswered, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -269,19 +286,19 @@ internal sealed class HttpBridge : IDisposable
         }
     }
 
-    private Task WriteErrorAsync(string rawId, int code, string text, CancellationToken ct)
+    private Task WriteErrorAsync(JsonElement? id, int code, string text, CancellationToken ct)
     {
-        var error = new JsonObject
+        var response = new
         {
-            ["jsonrpc"] = "2.0",
-            ["id"] = JsonNode.Parse(rawId),
-            ["error"] = new JsonObject { ["code"] = code, ["message"] = text },
+            jsonrpc = "2.0",
+            id,
+            error = new { code, message = text }
         };
 
-        return WriteLineAsync(error.ToJsonString(), ct);
+        return WriteLineAsync(JsonSerializer.Serialize(response), ct);
     }
 
-    private async Task TryWriteErrorsAsync(HashSet<string> ids, CancellationTokenSource stop)
+    private async Task TryWriteErrorsAsync(HashSet<JsonElement> ids, CancellationTokenSource stop)
     {
         try
         {
@@ -291,7 +308,7 @@ internal sealed class HttpBridge : IDisposable
                     .ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
             // The bridge is already shutting down.
         }
@@ -323,11 +340,11 @@ internal sealed class HttpBridge : IDisposable
         return $"DavBluPC returned HTTP {(int)response.StatusCode}: {detail}";
     }
 
-    /// <summary>The parts of a JSON-RPC message (or batch) that matter for routing. IDs are kept as raw JSON.</summary>
+    /// <summary>The parts of a JSON-RPC message (or batch) that matter for routing.</summary>
     private sealed class Message
     {
-        public List<string> RequestIds { get; } = [];
-        public List<string> ResponseIds { get; } = [];
+        public List<JsonElement> RequestIds { get; } = [];
+        public List<JsonElement> ResponseIds { get; } = [];
         public bool IsInitialize { get; private set; }
         public string? ProtocolVersion { get; private set; }
 
@@ -365,7 +382,7 @@ internal sealed class HttpBridge : IDisposable
                 IsInitialize |= method.ValueKind == JsonValueKind.String && method.ValueEquals("initialize");
                 if (hasId)
                 {
-                    RequestIds.Add(id.GetRawText());
+                    RequestIds.Add(id.Clone());
                 }
 
                 return;
@@ -373,7 +390,7 @@ internal sealed class HttpBridge : IDisposable
 
             if (hasId)
             {
-                ResponseIds.Add(id.GetRawText());
+                ResponseIds.Add(id.Clone());
             }
 
             if (element.TryGetProperty("result", out var result)

@@ -13,9 +13,33 @@ internal sealed class DesktopInput(
     DavBluPcOptions options, AgentRegistry agents, SafetyController safety, InputCoordinator coordinator,
     ElementRefStore refs, IWindowService windows, IUiAutomationService uia, IInputService input)
 {
+    private readonly Lock _pauseGate = new();
+    private CancellationTokenSource _pause = new();
+
     public IInputService Hardware => input;
     public IUiAutomationService Uia => uia;
     public bool Restore => options.RestoreHumanCursor;
+
+    public void OnPauseStateChanged(bool paused)
+    {
+        if (!paused) return;
+
+        // Cancel active and queued operations before release can wait on the input service.
+        CancellationTokenSource previous;
+        lock (_pauseGate)
+        {
+            previous = _pause;
+            _pause = new();
+        }
+        try
+        {
+            using (previous) previous.Cancel();
+        }
+        finally
+        {
+            input.ReleaseAllHeldInputs();
+        }
+    }
 
     public void Check(ToolExecutionContext context)
     {
@@ -34,14 +58,46 @@ internal sealed class DesktopInput(
     }
 
     public Task<McpToolCallResult> RunAsync(ToolExecutionContext context, Action action, string message) =>
-        coordinator.ExecuteHardwareAsync(context.AgentId, _ =>
-        {
-            action();
-            return Task.FromResult(McpToolCallResult.Ok(message));
-        }, context.CancellationToken);
+        RunAsync(context, _ => action(), message);
 
-    public Task<McpToolCallResult> OnElementAsync(JsonElement? args, ToolExecutionContext context, string badge,
-        Func<UiElementTarget, ElementActionResult?> tryUia, Action<PointPx> hardware, bool ripple)
+    public Task<McpToolCallResult> RunAsync(ToolExecutionContext context, Action<ToolExecutionContext> action,
+        string message) => RunHardwareAsync(context, active =>
+        {
+            action(active);
+            return McpToolCallResult.Ok(message);
+        });
+
+    private async Task<McpToolCallResult> RunHardwareAsync(ToolExecutionContext context,
+        Func<ToolExecutionContext, McpToolCallResult> action)
+    {
+        CancellationTokenSource linked;
+        lock (_pauseGate)
+        {
+            Check(context);
+            linked = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, _pause.Token);
+        }
+        using (linked)
+        {
+            try
+            {
+                return await coordinator.ExecuteHardwareAsync(context.AgentId, token =>
+                {
+                    var active = context with { CancellationToken = token };
+                    var result = action(active);
+                    Check(active);
+                    return Task.FromResult(result);
+                }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (linked.IsCancellationRequested &&
+                !context.CancellationToken.IsCancellationRequested)
+            {
+                throw new AgentPausedException(safety.PauseReason);
+            }
+        }
+    }
+
+    public async Task<McpToolCallResult> OnElementAsync(JsonElement? args, ToolExecutionContext context, string badge,
+        Func<UiElementTarget, ElementActionResult?> tryUia, Action<PointPx, ToolExecutionContext> hardware, bool ripple)
     {
         Check(context);
         var mode = args.GetString("mode", "auto") switch
@@ -53,36 +109,27 @@ internal sealed class DesktopInput(
         };
 
         var target = refs.Resolve(context.AgentId, args);
-        var bounds = uia.RefreshBounds(target) ?? target.Bounds;
-        Cursor(context, bounds.Center, badge, ripple ? "click" : null, bounds);
+        McpToolCallResult Stale() => McpToolCallResult.Error(
+            $"Element '{args.RequiredString("ref_id")}' is no longer available. Call get_ui_tree again.");
+        var bounds = uia.RefreshBounds(target);
+        if (bounds is { IsEmpty: false } pending)
+            Cursor(context, pending.Center, $"{badge}...", highlight: pending);
 
-        if (mode != InputExecutionMode.HardwareOnly)
+        Check(context);
+        var result = mode == InputExecutionMode.HardwareOnly ? null : tryUia(target);
+        Check(context);
+        if (result?.Success == true)
         {
-            ElementActionResult? result;
-            try
-            {
-                Check(context);
-                result = tryUia(target);
-            }
-            catch (Exception ex) when (mode == InputExecutionMode.Auto &&
-                ex is not AgentPausedException and not OperationCanceledException)
-            {
-                result = null;
-            }
-
-            if (result?.Success == true)
-            {
-                return Task.FromResult(McpToolCallResult.Ok($"{result.MethodUsed} succeeded. {result.Message}"));
-            }
-
-            if (mode == InputExecutionMode.UiaOnly)
-            {
-                return Task.FromResult(McpToolCallResult.Error(result?.Message ??
-                    "No compatible UI Automation pattern for this action."));
-            }
+            if ((result.TargetBounds ?? bounds) is { IsEmpty: false } actual)
+                Cursor(context, actual.Center, badge, ripple ? "click" : null, actual);
+            return McpToolCallResult.Ok($"{result.MethodUsed} succeeded. {result.Message}");
         }
 
-        return RunAsync(context, () =>
+        if (bounds is null) return Stale();
+        if (mode == InputExecutionMode.UiaOnly || result is { ShouldFallbackToHardware: false })
+            return McpToolCallResult.Error(result?.Message ?? "No compatible UI Automation pattern for this action.");
+
+        return await RunHardwareAsync(context, active =>
         {
             var hwnd = target.WindowHandle;
             if (hwnd != 0 && windows.GetForegroundWindow()?.Handle != hwnd && !windows.FocusWindow(hwnd))
@@ -91,11 +138,13 @@ internal sealed class DesktopInput(
             }
 
             // Waiting for the user or restoring the window may have moved the target.
-            var current = uia.RefreshBounds(target) ?? bounds;
+            if (uia.RefreshBounds(target) is not { } current) return Stale();
             if (current.IsEmpty) throw new InvalidOperationException("The element has no clickable bounds.");
-            Cursor(context, current.Center, badge, "click", current);
-            hardware(current.Center);
-        }, $"{badge} completed using hardware input.");
+            Cursor(active, current.Center, $"{badge}...", highlight: current);
+            hardware(current.Center, active);
+            Cursor(active, current.Center, badge, "click", current);
+            return McpToolCallResult.Ok($"{badge} completed using hardware input.");
+        }).ConfigureAwait(false);
     }
 }
 
@@ -107,7 +156,7 @@ internal abstract class MouseTool(DesktopInput desktop, string name, string desc
     public Task<McpToolCallResult> ExecuteAsync(JsonElement? arguments, ToolExecutionContext context)
     {
         var point = new PointPx(arguments.GetInt("x"), arguments.GetInt("y"));
-        return desktop.RunAsync(context, () => Apply(arguments, context, point), $"{name} at ({point.X}, {point.Y}).");
+        return desktop.RunAsync(context, active => Apply(arguments, active, point), $"{name} at ({point.X}, {point.Y}).");
     }
 
     protected abstract void Apply(JsonElement? args, ToolExecutionContext context, PointPx point);
@@ -130,20 +179,21 @@ internal sealed class MouseMoveTool(DesktopInput desktop) :
 {
     protected override void Apply(JsonElement? args, ToolExecutionContext context, PointPx point)
     {
-        Desktop.Cursor(context, point, "move");
         Desktop.Hardware.MoveMouse(point.X, point.Y);
+        Desktop.Cursor(context, point, "move");
     }
 }
 
 internal sealed class MouseClickTool(DesktopInput desktop) :
-    MouseTool(desktop, "mouse_click", "Click at physical screen coordinates.", Button(), Int("clicks", 1, 1))
+    MouseTool(desktop, "mouse_click", "Click at physical screen coordinates.", Button(), Int("clicks", 1, 1, 10))
 {
     protected override void Apply(JsonElement? args, ToolExecutionContext context, PointPx point)
     {
         var button = ParseButton(args);
-        var clicks = args.GetInt("clicks", 1, min: 1);
+        var clicks = args.GetInt("clicks", 1, min: 1, max: 10);
+        Desktop.Cursor(context, point, "click...");
+        Desktop.Hardware.ClickMouse(point.X, point.Y, button, clicks, Desktop.Restore, context.CancellationToken);
         Desktop.Cursor(context, point, "click", "click");
-        Desktop.Hardware.ClickMouse(point.X, point.Y, button, clicks, restoreCursor: Desktop.Restore);
     }
 }
 
@@ -153,29 +203,30 @@ internal sealed class MouseButtonTool(DesktopInput desktop, bool down) : MouseTo
     protected override void Apply(JsonElement? args, ToolExecutionContext context, PointPx point)
     {
         var button = ParseButton(args);
-        Desktop.Cursor(context, point, down ? "mouse down" : "mouse up", "click");
         if (down) Desktop.Hardware.MouseDown(point.X, point.Y, button);
         else Desktop.Hardware.MouseUp(point.X, point.Y, button);
+        Desktop.Cursor(context, point, down ? "mouse down" : "mouse up", "click");
     }
 }
 
 internal sealed class MouseDragTool(DesktopInput desktop) : IMcpTool
 {
     public McpToolDefinition Definition { get; } = Define("mouse_drag", "Drag between physical screen coordinates.",
-        Int("from_x"), Int("from_y"), Int("to_x"), Int("to_y"), MouseTool.Button(), Int("duration_ms", 250, 0));
+        Int("from_x"), Int("from_y"), Int("to_x"), Int("to_y"), MouseTool.Button(), Int("duration_ms", 250, 0, 5000));
 
     public Task<McpToolCallResult> ExecuteAsync(JsonElement? arguments, ToolExecutionContext context)
     {
         var start = new PointPx(arguments.GetInt("from_x"), arguments.GetInt("from_y"));
         var end = new PointPx(arguments.GetInt("to_x"), arguments.GetInt("to_y"));
-        var duration = arguments.GetInt("duration_ms", 250, min: 0);
+        var duration = arguments.GetInt("duration_ms", 250, min: 0, max: 5000);
         var button = MouseTool.ParseButton(arguments);
 
-        return desktop.RunAsync(context, () =>
+        return desktop.RunAsync(context, active =>
         {
-            desktop.Cursor(context, start, "drag", "click");
-            desktop.Cursor(context, end, "drag");
-            desktop.Hardware.DragMouse(start.X, start.Y, end.X, end.Y, button, duration, restoreCursor: desktop.Restore);
+            desktop.Cursor(active, start, "drag...");
+            desktop.Hardware.DragMouse(start.X, start.Y, end.X, end.Y, button, duration, desktop.Restore,
+                active.CancellationToken);
+            desktop.Cursor(active, end, "drag", "click");
         }, $"Dragged to ({end.X}, {end.Y}).");
     }
 }
@@ -188,8 +239,8 @@ internal sealed class MouseScrollTool(DesktopInput desktop) : MouseTool(desktop,
     {
         var dy = checked(args.GetInt("delta_y") * 120);
         var dx = checked(args.GetInt("delta_x", 0) * 120);
-        Desktop.Cursor(context, point, "scroll", "scroll");
         Desktop.Hardware.ScrollMouse(point.X, point.Y, dy, dx, restoreCursor: Desktop.Restore);
+        Desktop.Cursor(context, point, "scroll", "scroll");
     }
 }
 
@@ -197,16 +248,17 @@ internal sealed class ClickElementTool(DesktopInput desktop) : IMcpTool
 {
     public McpToolDefinition Definition { get; } = Define("click_element",
         "Click a UI ref. Auto prefers UI Automation for single left clicks, then uses hardware if needed. " +
-        "Use uia to avoid hardware input.", Str("ref_id"), MouseTool.Button(), Int("clicks", 1, 1),
+        "Use uia to avoid hardware input.", Str("ref_id"), MouseTool.Button(), Int("clicks", 1, 1, 10),
         Choice("mode", "auto", "auto", "uia", "hardware"));
 
     public Task<McpToolCallResult> ExecuteAsync(JsonElement? arguments, ToolExecutionContext context)
     {
         var button = MouseTool.ParseButton(arguments);
-        var clicks = arguments.GetInt("clicks", 1, min: 1);
+        var clicks = arguments.GetInt("clicks", 1, min: 1, max: 10);
         return desktop.OnElementAsync(arguments, context, "click",
             target => button == MouseButtonKind.Left && clicks == 1 ? Activate(target) : null,
-            p => desktop.Hardware.ClickMouse(p.X, p.Y, button, clicks, restoreCursor: desktop.Restore), ripple: true);
+            (p, active) => desktop.Hardware.ClickMouse(p.X, p.Y, button, clicks, desktop.Restore,
+                active.CancellationToken), ripple: true);
     }
 
     private ElementActionResult? Activate(UiElementTarget target)

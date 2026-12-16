@@ -45,14 +45,14 @@ public sealed class AgentRegistry
 
                 if (initialCursor is { } cursor)
                 {
-                    state = state with { CursorX = cursor.X, CursorY = cursor.Y, TargetX = cursor.X, TargetY = cursor.Y };
+                    state = state with { CursorX = cursor.X, CursorY = cursor.Y, TargetX = cursor.X, TargetY = cursor.Y, HasCursorPosition = true };
                 }
 
                 entry.State = state;
             }
             else
             {
-                state = AddLocked(agentId, name, colorHex, initialCursor?.X ?? 0, initialCursor?.Y ?? 0);
+                state = AddLocked(agentId, name, colorHex, initialCursor?.X ?? 0, initialCursor?.Y ?? 0, hasCursorPosition: initialCursor.HasValue);
             }
         }
 
@@ -120,18 +120,19 @@ public sealed class AgentRegistry
             // A newly registered agent appears directly at its target.
             var current = _agents.TryGetValue(agentId, out var entry)
                 ? entry.State
-                : AddLocked(agentId, name: null, colorHex: null, targetX, targetY);
+                : AddLocked(agentId, name: null, colorHex: null, targetX, targetY, hasCursorPosition: true);
 
             state = current with
             {
-                CursorX = current.TargetX,
-                CursorY = current.TargetY,
+                CursorX = current.HasCursorPosition ? current.TargetX : targetX,
+                CursorY = current.HasCursorPosition ? current.TargetY : targetY,
                 TargetX = targetX,
                 TargetY = targetY,
                 CurrentAction = action ?? current.CurrentAction,
                 HighlightBounds = highlight,
                 LastEffect = effect ?? current.LastEffect,
                 LastActivityUtc = DateTimeOffset.UtcNow,
+                HasCursorPosition = true,
             };
 
             _agents[agentId].State = state;
@@ -199,7 +200,7 @@ public sealed class AgentRegistry
         Changed?.Invoke();
     }
 
-    private AgentState AddLocked(string agentId, string? name, string? colorHex, double x, double y)
+    private AgentState AddLocked(string agentId, string? name, string? colorHex, double x, double y, bool hasCursorPosition = false)
     {
         var now = DateTimeOffset.UtcNow;
         var state = new AgentState(
@@ -215,7 +216,8 @@ public sealed class AgentRegistry
             ConnectedAtUtc: now,
             LastActivityUtc: now,
             IsBusy: false,
-            LastEffect: null);
+            LastEffect: null,
+            HasCursorPosition: hasCursorPosition);
 
         _agents.Add(agentId, new Entry(_nextSequence++, state));
         return state;

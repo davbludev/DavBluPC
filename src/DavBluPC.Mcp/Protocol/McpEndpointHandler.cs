@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using DavBluPC.Core.Services;
 using DavBluPC.Mcp.Tools;
@@ -10,8 +11,24 @@ public sealed class McpEndpointHandler(
     Func<string> endpointUrl, CancellationToken stopping = default)
 {
     public const string ProtocolVersion = "2025-03-26";
-    public const string ServerVersion = "0.1.0";
+    public static readonly string ServerVersion = typeof(DavBluMcpServer).Assembly.GetName().Version!.ToString(3);
     public const string SessionHeader = "Mcp-Session-Id";
+
+    private readonly ConcurrentDictionary<(string Session, RequestId Id), CancellationTokenSource> _inFlight = new();
+
+    private readonly record struct RequestId(JsonElement Value)
+    {
+        public bool Equals(RequestId other) => JsonElement.DeepEquals(Value, other.Value);
+        public override int GetHashCode() => Value.ValueKind == JsonValueKind.String
+            ? StringComparer.Ordinal.GetHashCode(Value.GetString()!) : Value.GetDouble().GetHashCode();
+    }
+
+    private static string NegotiateProtocol(JsonElement? parameters)
+    {
+        var offered = parameters is { } init && init.TryGetProperty("protocolVersion", out var version)
+            && version.ValueKind == JsonValueKind.String ? version.GetString() : null;
+        return offered is "2025-06-18" or ProtocolVersion or "2024-11-05" ? offered : ProtocolVersion;
+    }
 
     private const string Instructions =
         "Prefer get_ui_tree to inspect Windows UI and click_element or set_element_value to act on refs. " +
@@ -41,11 +58,17 @@ public sealed class McpEndpointHandler(
             return;
         }
 
-        var sessionId = request.Headers[SessionHeader].ToString();
+        var sessionId = request.Headers.TryGetValue(SessionHeader, out var header) ? header.ToString() : null;
         if (HttpMethods.IsDelete(request.Method))
         {
-            sessions.CloseSession(sessionId);
+            if (sessionId != null) sessions.CloseSession(sessionId);
             response.StatusCode = StatusCodes.Status204NoContent;
+            return;
+        }
+
+        if (HttpMethods.IsGet(request.Method) && sessionId != null && !sessions.TryGetAgentId(sessionId, out _))
+        {
+            response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
 
@@ -68,7 +91,7 @@ public sealed class McpEndpointHandler(
         await PostAsync(context, sessionId, cancellation.Token);
     }
 
-    private async Task StreamAsync(HttpContext context, string sessionId)
+    private async Task StreamAsync(HttpContext context, string? sessionId)
     {
         var response = context.Response;
         response.ContentType = "text/event-stream";
@@ -80,7 +103,7 @@ public sealed class McpEndpointHandler(
         {
             do
             {
-                sessions.TryGetAgentId(sessionId, out _);
+                if (sessionId != null && !sessions.TryGetAgentId(sessionId, out _)) break;
                 await response.WriteAsync(": keepalive\n\n", ct);
                 await response.Body.FlushAsync(ct);
             }
@@ -92,7 +115,7 @@ public sealed class McpEndpointHandler(
         }
     }
 
-    private async Task PostAsync(HttpContext context, string sessionId, CancellationToken ct)
+    private async Task PostAsync(HttpContext context, string? sessionId, CancellationToken ct)
     {
         JsonDocument document;
         try
@@ -119,11 +142,16 @@ public sealed class McpEndpointHandler(
             var replies = new List<JsonRpcResponse>();
             if (batch)
             {
-                foreach (var item in root.EnumerateArray()) await ProcessAsync(item);
+                foreach (var item in root.EnumerateArray())
+                {
+                    await ProcessAsync(item);
+                    if (context.Response.StatusCode == StatusCodes.Status404NotFound) return;
+                }
             }
             else
             {
                 await ProcessAsync(root);
+                if (context.Response.StatusCode == StatusCodes.Status404NotFound) return;
             }
 
             if (replies.Count == 0)
@@ -150,7 +178,7 @@ public sealed class McpEndpointHandler(
     }
 
     private async Task<JsonRpcResponse?> DispatchAsync(
-        JsonElement item, HttpContext context, string sessionId, CancellationToken ct)
+        JsonElement item, HttpContext context, string? sessionId, CancellationToken ct)
     {
         JsonRpcRequest? request;
         try
@@ -171,10 +199,23 @@ public sealed class McpEndpointHandler(
         var notification = !item.TryGetProperty("id", out _);
         var parameters = request.Params;
         var id = request.Id;
+        string? sessionAgent = null;
+        if (request.Method != "initialize" && sessionId != null && !sessions.TryGetAgentId(sessionId, out sessionAgent))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return null;
+        }
 
         if (request.Method is "notifications/initialized" or "notifications/cancelled")
         {
-            sessions.TryGetAgentId(sessionId, out _);
+            if (request.Method == "notifications/cancelled" && parameters is { ValueKind: JsonValueKind.Object } cancel
+                && cancel.TryGetProperty("requestId", out var target)
+                && target.ValueKind is JsonValueKind.String or JsonValueKind.Number
+                && _inFlight.TryGetValue((sessionId ?? "", new RequestId(target)), out var pending))
+            {
+                try { pending.Cancel(); }
+                catch (ObjectDisposedException) { /* The request completed concurrently. */ }
+            }
             return null;
         }
 
@@ -183,24 +224,29 @@ public sealed class McpEndpointHandler(
             return notification ? null : Failure(id, -32602, "Invalid params");
         }
 
+        // Concurrent clients can use the same initialize ID before they have a session.
+        using var cancellation = id.HasValue && request.Method != "initialize"
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+        var key = (sessionId ?? "", new RequestId(id.GetValueOrDefault()));
+        if (cancellation != null && !_inFlight.TryAdd(key, cancellation))
+            return Failure(id, -32600, "Request ID already in use.");
+
         try
         {
-            if (request.Method is "ping" or "tools/list") sessions.TryGetAgentId(sessionId, out _);
             object result;
             switch (request.Method)
             {
                 case "initialize":
-                    // Clients may offer 2024-11-05 or 2025-06-18. Advertise the server's supported revision.
                     var clientName = parameters is { } init && init.TryGetProperty("clientInfo", out var info)
                         ? JsonArgHelper.GetString(info, "name") : null;
-                    if (!sessions.TryGetAgentId(sessionId, out _))
+                    if (sessionId == null || !sessions.TryGetAgentId(sessionId, out _))
                     {
                         sessionId = sessions.CreateSession(clientName);
                     }
                     context.Response.Headers[SessionHeader] = sessionId;
                     result = new
                     {
-                        protocolVersion = ProtocolVersion,
+                        protocolVersion = NegotiateProtocol(parameters),
                         capabilities = new { tools = new { listChanged = false } },
                         serverInfo = new { name = "DavBluPC", version = ServerVersion },
                         instructions = Instructions
@@ -226,9 +272,10 @@ public sealed class McpEndpointHandler(
 
                     var explicitId = parameters.GetString("agentId") ?? parameters.GetString("agent_id")
                         ?? context.Request.Headers["Mcp-Agent-Id"].FirstOrDefault();
-                    var agentId = sessions.ResolveOrCreateAgentId(sessionId, explicitId, parameters.GetString("clientName"));
+                    var agentId = sessionAgent ?? sessions.ResolveStatelessAgentId(explicitId, parameters.GetString("clientName"));
                     var agentName = agents.TryGet(agentId, out var agent) ? agent.Name : agentId;
-                    result = await tools.ExecuteAsync(name, arguments, new ToolExecutionContext(agentId, agentName, ct));
+                    result = await tools.ExecuteAsync(name, arguments,
+                        new ToolExecutionContext(agentId, agentName, cancellation?.Token ?? ct));
                     break;
 
                 default:
@@ -245,9 +292,17 @@ public sealed class McpEndpointHandler(
         {
             throw;
         }
+        catch (OperationCanceledException) when (cancellation?.IsCancellationRequested == true)
+        {
+            return Failure(id, -32800, "Request cancelled.");
+        }
         catch (Exception)
         {
             return notification ? null : Failure(id, -32603, "Internal error");
+        }
+        finally
+        {
+            if (cancellation != null) _inFlight.TryRemove(key, out _);
         }
     }
 

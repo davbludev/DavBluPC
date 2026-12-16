@@ -108,16 +108,20 @@ public sealed class McpServerTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public async Task Initialize_NegotiatesProtocolAdvertisesToolsAndRegistersTheClient()
+    [Theory]
+    [InlineData("2025-06-18", "2025-06-18")]
+    [InlineData("2025-03-26", "2025-03-26")]
+    [InlineData("2024-11-05", "2024-11-05")]
+    [InlineData("unknown", "2025-03-26")]
+    public async Task Initialize_NegotiatesProtocolAdvertisesToolsAndRegistersTheClient(string offered, string expected)
     {
-        var (session, result) = await InitializeClientAsync("Writer");
+        var (session, result) = await InitializeClientAsync("Writer", offered);
 
         Assert.False(string.IsNullOrWhiteSpace(session));
-        Assert.Equal("2025-03-26", result.GetProperty("protocolVersion").GetString());
+        Assert.Equal(expected, result.GetProperty("protocolVersion").GetString());
         var server = result.GetProperty("serverInfo");
         Assert.Equal("DavBluPC", server.GetProperty("name").GetString());
-        Assert.False(string.IsNullOrWhiteSpace(server.GetProperty("version").GetString()));
+        Assert.Equal("1.0.0", server.GetProperty("version").GetString());
         var tools = result.GetProperty("capabilities").GetProperty("tools");
         Assert.False(tools.GetProperty("listChanged").GetBoolean());
         Assert.Equal("Writer", Assert.Single(_agents.GetAll()).Name);
@@ -216,6 +220,15 @@ public sealed class McpServerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task GetUiTree_DefaultsToEightLevelsAndCapsDepthAtTwenty()
+    {
+        var session = await OpenSessionAsync();
+        await CallToolAsync(session, "get_ui_tree");
+        await CallToolAsync(session, "get_ui_tree", new { max_depth = 50 });
+        AssertCalls(new GetUiTree(null, 8, 250, false), new GetUiTree(null, 20, 250, false));
+    }
+
+    [Fact]
     public async Task GetUiTree_StoresRefsAndAutoClickInvokesWithoutMovingTheHumanCursor()
     {
         var session = await OpenSessionAsync();
@@ -242,11 +255,11 @@ public sealed class McpServerTests : IAsyncLifetime
     [Theory]
     [InlineData("hardware")]
     [InlineData("auto")]
-    public async Task ClickElement_HardwareOrFailedInvokeClicksUpdatedBoundsAndRestoresCursor(string mode)
+    public async Task ClickElement_HardwareOrUnsupportedInvokeClicksUpdatedBoundsAndRestoresCursor(string mode)
     {
         var (session, button) = await OpenWithTargetAsync("e1");
         var humanCursor = _desktop.Input.Cursor;
-        _desktop.Uia.InvokeResult = new(false, "Invoke", "Unavailable");
+        _desktop.Uia.InvokeResult = FakeUiAutomationService.Unsupported("Invoke");
         _desktop.Windows.IsForeground = false;
         var focusedBounds = new RectPx(280, 80, 100, 60);
         _desktop.Uia.BoundsFor = target => _desktop.Windows.IsForeground ? focusedBounds : target.Bounds;
@@ -264,6 +277,78 @@ public sealed class McpServerTests : IAsyncLifetime
         Assert.Equal(humanCursor, _desktop.Input.Cursor);
         AssertClickCursor(focusedBounds);
     }
+
+    [Fact]
+    public async Task CancelledNotification_StopsOnlyTheMatchingSessionRequest()
+    {
+        var session = await OpenSessionAsync();
+        var other = await OpenSessionAsync("Other");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _agents.Changed += () =>
+        {
+            if (_agents.GetAll().Any(a => a.CurrentAction == "wait_for_window")) started.TrySetResult();
+        };
+        const string id = "привет";
+        using var request = Post(new
+        {
+            jsonrpc = "2.0", id, method = "tools/call",
+            @params = new { name = "wait_for_window", arguments = new { title_contains = "missing", timeout_ms = 30000 } }
+        }, session);
+        var waiting = _client.SendAsync(request);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var notification = new { jsonrpc = "2.0", method = "notifications/cancelled", @params = new { requestId = id } };
+        using var unrelated = Post(notification, other);
+        using var ignored = await _client.SendAsync(unrelated);
+        Assert.Equal(HttpStatusCode.Accepted, ignored.StatusCode);
+        Assert.False(waiting.IsCompleted);
+        using var cancel = Post(notification, session);
+        using var accepted = await _client.SendAsync(cancel);
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        using var response = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+        var body = await ReadJsonAsync(response);
+        Assert.Equal(id, body.GetProperty("id").GetString());
+        Assert.Equal(-32800, body.GetProperty("error").GetProperty("code").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("click_element", "e1", false)]
+    [InlineData("click_element", "e1", true)]
+    [InlineData("set_element_value", "e2", false)]
+    [InlineData("set_element_value", "e2", true)]
+    public async Task StaleElement_NeverUsesCachedBoundsForHardware(string tool, string id, bool staleAfterFocus)
+    {
+        var (session, _) = await OpenWithTargetAsync(id);
+        _desktop.Uia.InvokeResult = FakeUiAutomationService.Unsupported("Invoke");
+        _desktop.Uia.SetValueResult = FakeUiAutomationService.Unsupported("Value");
+        _desktop.Windows.IsForeground = false;
+        _desktop.Uia.BoundsFor = target => staleAfterFocus && !_desktop.Windows.IsForeground ? target.Bounds : null;
+
+        var error = await CallToolAsync(session, tool, ElementArguments(id), expectError: true);
+
+        Assert.Equal($"Element '{id}' is no longer available. Call get_ui_tree again.", ReadText(error));
+        Assert.DoesNotContain(_desktop.Calls, c => c is ClickMouse or TypeText or Hotkey or PressKey);
+        Assert.Equal(staleAfterFocus ? 2 : 1, _desktop.Calls.OfType<RefreshBounds>().Count());
+        Assert.Null(Assert.Single(_agents.GetAll()).LastEffect);
+    }
+
+    [Theory]
+    [InlineData("click_element", "e1", "Timed out after delivery")]
+    [InlineData("set_element_value", "e2", "Read-only")]
+    public async Task Auto_NonRetryableUiaFailureReturnsErrorWithoutHardware(string tool, string id, string message)
+    {
+        var (session, _) = await OpenWithTargetAsync(id);
+        _desktop.Uia.InvokeResult = new(false, "Invoke", message, ShouldFallbackToHardware: false);
+        _desktop.Uia.SetValueResult = new(false, "Value", message, ShouldFallbackToHardware: false);
+
+        var error = await CallToolAsync(session, tool, ElementArguments(id), expectError: true);
+
+        Assert.Equal(message, ReadText(error));
+        Assert.DoesNotContain(_desktop.Calls, c => c is GetForegroundWindow or ClickMouse or TypeText or Hotkey);
+        Assert.Null(Assert.Single(_agents.GetAll()).LastEffect);
+    }
+
+    private static object ElementArguments(string id) =>
+        id == "e1" ? new { ref_id = id } : new { ref_id = id, value = "new title" };
 
     [Fact]
     public async Task ClickElement_UiaOnlyReturnsTheFailureWithoutHardwareFallback()
@@ -290,10 +375,10 @@ public sealed class McpServerTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task SetElementValue_FailedUiaClicksSelectsAllAndTypesInOrder()
+    public async Task SetElementValue_UnsupportedUiaClicksSelectsAllAndTypesInOrder()
     {
         var (session, edit) = await OpenWithTargetAsync("e2");
-        _desktop.Uia.SetValueResult = new(false, "Value", "Unavailable");
+        _desktop.Uia.SetValueResult = FakeUiAutomationService.Unsupported("Value");
         const string value = "New title ✓";
 
         var content = await CallToolAsync(session, "set_element_value", new { ref_id = "e2", value, mode = "auto" });
@@ -322,6 +407,22 @@ public sealed class McpServerTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("mouse_click", """{"x":1,"y":2}""")]
+    [InlineData("mouse_drag", """{"from_x":1,"from_y":2,"to_x":3,"to_y":4}""")]
+    [InlineData("type_text", """{"text":"hello"}""")]
+    public async Task PauseDuringInput_CancelsImmediatelyAndReleasesHeldInputs(string tool, string json)
+    {
+        var session = await OpenSessionAsync();
+        _desktop.Input.DuringInput = _ => _safety.Pause();
+
+        var error = await CallToolAsync(session, tool, JsonSerializer.Deserialize<JsonElement>(json), expectError: true);
+
+        Assert.Contains("paused", ReadText(error), StringComparison.OrdinalIgnoreCase);
+        AssertCalls(new ReleaseAllHeldInputs());
+        Assert.Null(Assert.Single(_agents.GetAll()).LastEffect);
+    }
+
+    [Theory]
     [InlineData("mouse_move", """{"x":1,"y":2}""")]
     [InlineData("mouse_click", """{"x":1,"y":2}""")]
     [InlineData("mouse_down", """{"x":1,"y":2}""")]
@@ -345,8 +446,8 @@ public sealed class McpServerTests : IAsyncLifetime
     {
         var session = await OpenSessionAsync();
         await CallToolAsync(session, "get_ui_tree");
-        _desktop.ClearCalls();
         _safety.Pause();
+        _desktop.ClearCalls();
 
         var error = await CallToolAsync(session, tool, JsonSerializer.Deserialize<JsonElement>(json), expectError: true);
 
@@ -369,6 +470,25 @@ public sealed class McpServerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task UnknownSession_ReturnsNotFoundForPostAndGetWithoutCreatingAnAgent()
+    {
+        using var post = Post(new
+        {
+            jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "get_ui_tree" }
+        }, "expired");
+        using var postResponse = await _client.SendAsync(post);
+        Assert.Equal(HttpStatusCode.NotFound, postResponse.StatusCode);
+
+        using var get = new HttpRequestMessage(HttpMethod.Get, "/mcp");
+        get.Headers.Add(SessionHeader, "expired");
+        get.Headers.Accept.ParseAdd("text/event-stream");
+        using var getResponse = await _client.SendAsync(get, HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.NotFound, getResponse.StatusCode);
+        Assert.Empty(_agents.GetAll());
+        Assert.Empty(_desktop.Calls);
+    }
+
+    [Fact]
     public async Task DeleteSession_RemovesOnlyItsAgentCursorAndStoredRefs()
     {
         var (session, _) = await OpenWithTargetAsync("e1");
@@ -382,9 +502,13 @@ public sealed class McpServerTests : IAsyncLifetime
         using var response = await _client.SendAsync(request);
 
         Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Single(_desktop.Calls.OfType<ReleaseAllHeldInputs>());
         Assert.False(_agents.TryGet(agent.AgentId, out _));
         Assert.False(_refs.TryResolve(agent.AgentId, "e1", out _));
         Assert.Equal("Other", Assert.Single(_agents.GetAll()).Name);
+        using var expired = Post(new { jsonrpc = "2.0", id = 1, method = "ping" }, session);
+        using var expiredResponse = await _client.SendAsync(expired);
+        Assert.Equal(HttpStatusCode.NotFound, expiredResponse.StatusCode);
     }
 
     private async Task AssertHealthAsync(bool paused, int activeAgents)
@@ -401,6 +525,7 @@ public sealed class McpServerTests : IAsyncLifetime
     private void AssertClickCursor(RectPx bounds)
     {
         var agent = Assert.Single(_agents.GetAll());
+        Assert.True(agent.HasCursorPosition);
         Assert.Equal((double)bounds.CenterX, agent.TargetX);
         Assert.Equal((double)bounds.CenterY, agent.TargetY);
         Assert.Equal(bounds, agent.HighlightBounds);
@@ -434,11 +559,12 @@ public sealed class McpServerTests : IAsyncLifetime
         return session;
     }
 
-    private async Task<(string Session, JsonElement Result)> InitializeClientAsync(string name)
+    private async Task<(string Session, JsonElement Result)> InitializeClientAsync(string name,
+        string protocolVersion = "2025-03-26")
     {
         var (result, session) = await RpcAsync("initialize", new
         {
-            protocolVersion = "2025-03-26",
+            protocolVersion,
             capabilities = new { },
             clientInfo = new { name, version = "1.0" }
         });

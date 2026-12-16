@@ -125,6 +125,12 @@ internal static unsafe partial class Win32Api
     [LibraryImport("user32.dll")]
     public static partial int GetSystemMetrics(int nIndex);
 
+    public const uint MONITOR_DEFAULTTONULL = 0;
+
+    /// <summary>With <see cref="MONITOR_DEFAULTTONULL"/>, returns 0 if the point is not on any monitor.</summary>
+    [LibraryImport("user32.dll")]
+    public static partial nint MonitorFromPoint(POINT pt, uint dwFlags);
+
     [LibraryImport("user32.dll", EntryPoint = "VkKeyScanExW")]
     public static partial short VkKeyScanEx(ushort ch, nint dwhkl);
 
@@ -144,6 +150,13 @@ internal static unsafe partial class Win32Api
     public const int SW_MAXIMIZE = 3;
     public const int SW_MINIMIZE = 6;
     public const int SW_RESTORE = 9;
+
+    public const nint HWND_TOP = 0;
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
     public const uint WM_CLOSE = 0x0010;
 
@@ -199,19 +212,18 @@ internal static unsafe partial class Win32Api
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetForegroundWindow(nint hWnd);
 
+    /// <summary>Whether the window has not processed any messages for about five seconds.</summary>
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool ShowWindow(nint hWnd, int nCmdShow);
+    public static partial bool IsHungAppWindow(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool ShowWindowAsync(nint hWnd, int nCmdShow);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool MoveWindow(
-        nint hWnd,
-        int x,
-        int y,
-        int nWidth,
-        int nHeight,
-        [MarshalAs(UnmanagedType.Bool)] bool bRepaint);
+    public static partial bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [LibraryImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -229,10 +241,6 @@ internal static unsafe partial class Win32Api
 
     [LibraryImport("kernel32.dll")]
     public static partial uint GetCurrentThreadId();
-
-    [LibraryImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool BringWindowToTop(nint hWnd);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

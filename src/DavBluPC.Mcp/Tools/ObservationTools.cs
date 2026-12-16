@@ -33,13 +33,13 @@ internal sealed class ListWindowsTool(IWindowService windows) : SyncTool(Define(
 internal sealed class GetUiTreeTool(IUiAutomationService uia, ElementRefStore refs) : SyncTool(Define(
     "get_ui_tree", "Primary way to inspect Windows UI — fast, structured, no screenshots needed. " +
     "Omit hwnd for the foreground window. Use returned refs with read_element, click_element or set_element_value.",
-    Int("hwnd", required: false), Int("max_depth", 6, 0, 12), Int("max_nodes", 250, 1, 600),
+    Int("hwnd", required: false), Int("max_depth", 8, 0, 20), Int("max_nodes", 250, 1, 600),
     Bool("include_offscreen", false)))
 {
     protected override McpToolCallResult Execute(JsonElement? args, ToolExecutionContext context)
     {
         var snapshot = uia.GetUiTree(args.GetLong("hwnd"),
-            Math.Min(12, args.GetInt("max_depth", 6, min: 0)),
+            Math.Min(20, args.GetInt("max_depth", 8, min: 0)),
             Math.Min(600, args.GetInt("max_nodes", 250, min: 1)),
             args.GetBool("include_offscreen", false), out var targets);
         refs.StoreTargets(context.AgentId, targets);

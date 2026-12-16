@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
@@ -23,6 +24,7 @@ internal sealed partial class CursorOverlayWindow : Window
     private nint _hwnd;
     private RectPx _bounds;
     private int _syncQueued;
+    private bool _allowClose;
 
     public CursorOverlayWindow(
         AgentRegistry agents,
@@ -46,6 +48,9 @@ internal sealed partial class CursorOverlayWindow : Window
         set => _canvas.HotkeyText = value;
     }
 
+    /// <summary>Lets the window be closed. Until then it ignores requests, as nothing would ever show it again.</summary>
+    public void AllowClose() => _allowClose = true;
+
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
@@ -65,6 +70,14 @@ internal sealed partial class CursorOverlayWindow : Window
                 | NativeMethods.WS_EX_NOACTIVATE
                 | NativeMethods.WS_EX_TOOLWINDOW);
 
+        // Agents must not mistake the cursors and the paused banner for a part of the applications they look at.
+        if (!NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE))
+        {
+            AppLog.Warning(
+                "The cursor overlay could not be excluded from screenshots.",
+                new Win32Exception(Marshal.GetLastPInvokeError()));
+        }
+
         _agents.Changed += QueueSync;
         _safety.PauseStateChanged += OnPauseStateChanged;
         _canvas.AnimationStarted += BringToTop;
@@ -78,6 +91,15 @@ internal sealed partial class CursorOverlayWindow : Window
     {
         base.OnDpiChanged(oldDpi, newDpi);
         Dispatcher.BeginInvoke(CoverVirtualScreen);
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (!_allowClose)
+        {
+            e.Cancel = true;
+        }
     }
 
     protected override void OnClosed(EventArgs e)
@@ -188,6 +210,12 @@ internal sealed partial class CursorOverlayWindow : Window
         public const uint SWP_FRAMECHANGED = 0x0020;
 
         public const int WM_DPICHANGED = 0x02E0;
+
+        public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
         public static extern nint GetWindowLongPtr(nint hwnd, int index);

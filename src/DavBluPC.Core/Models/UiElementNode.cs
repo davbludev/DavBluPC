@@ -57,7 +57,7 @@ public static class UiTreeFormatter
         AppendQuoted(sb, window.Title, MaxNameLength);
         sb.Append(
             CultureInfo.InvariantCulture,
-            $" process={window.ProcessName} pid={window.ProcessId} hwnd=0x{window.Handle:X} ");
+            $" process={window.ProcessName} pid={window.ProcessId} hwnd={window.Handle} ");
         AppendBounds(sb, window.Bounds);
         sb.Append(CultureInfo.InvariantCulture, $" nodes={snapshot.TotalNodes}");
         if (snapshot.Truncated)

@@ -23,7 +23,7 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
     private const double RippleMinRadius = 5;
     private const double RippleMaxRadius = 30;
 
-    // After an idle phase the elapsed time is meaningless for an animation step.
+    // Keeps cursors from jumping after the UI thread was busy for a while.
     private const double MaxFrameSeconds = 0.1;
 
     private static readonly Typeface NameTypeface = new(
@@ -97,7 +97,9 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
     public void Sync()
     {
         var now = DateTimeOffset.UtcNow;
-        var snapshot = _agents.GetAll();
+
+        // Agents without a position have not used their cursor yet. Showing them would stack them all at (0, 0).
+        var snapshot = _agents.GetAll().Where(agent => agent.HasCursorPosition).ToArray();
 
         _cursors.Clear();
         foreach (var agent in snapshot)
@@ -125,6 +127,8 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
 
         if (!_timer.IsEnabled)
         {
+            // The time spent idle must not count as animation time, or cursors would skip most of their way.
+            _lastFrame = Stopwatch.GetTimestamp();
             RenderFrame();
         }
     }
@@ -189,8 +193,8 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         var radius = 6 * scale;
 
         dc.PushOpacity(cursor.HighlightOpacity);
-        dc.DrawRoundedRectangle(Tint(cursor, 0x22), new Pen(Tint(cursor, 0x44), 7 * scale), rect, radius, radius);
-        dc.DrawRoundedRectangle(null, new Pen(cursor.Brush, 2 * scale), rect, radius, radius);
+        dc.DrawRoundedRectangle(Tint(cursor, 0x22), FrozenPen(Tint(cursor, 0x44), 7 * scale), rect, radius, radius);
+        dc.DrawRoundedRectangle(null, FrozenPen(cursor.Brush, 2 * scale), rect, radius, radius);
         dc.Pop();
     }
 
@@ -204,7 +208,11 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
 
             dc.PushOpacity(1 - ripple.Progress);
             dc.DrawEllipse(
-                Tint(cursor, 0x40), new Pen(cursor.Brush, 3 * scale), ToLocal(ripple.Position.X, ripple.Position.Y), radius, radius);
+                Tint(cursor, 0x40),
+                FrozenPen(cursor.Brush, 3 * scale),
+                ToLocal(ripple.Position.X, ripple.Position.Y),
+                radius,
+                radius);
             dc.Pop();
         }
     }

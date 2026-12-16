@@ -1,5 +1,9 @@
 using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security;
 using System.Windows;
+using System.Windows.Threading;
 using DavBluPC.Core.Configuration;
 using DavBluPC.Core.Services;
 using DavBluPC.Mcp;
@@ -18,11 +22,16 @@ namespace DavBluPC.Overlay;
 internal sealed partial class App : Application
 {
     private const string MutexName = "Local\\DavBluPC_SingleInstance_Mutex";
+    private const string ShowDashboardEventName = "Local\\DavBluPC_ShowDashboard_Event";
 
     private static readonly TimeSpan ServerStopTimeout = TimeSpan.FromSeconds(5);
 
     private Mutex? _singleInstance;
+    private EventWaitHandle? _showDashboardEvent;
+    private RegisteredWaitHandle? _showDashboardWait;
+    private Exception? _loggedException;
     private SafetyController? _safety;
+    private WindowsInputService? _input;
     private HumanActivityMonitor? _humanActivity;
     private DavBluMcpServer? _server;
     private CursorOverlayWindow? _overlayWindow;
@@ -34,22 +43,22 @@ internal sealed partial class App : Application
     {
         base.OnStartup(e);
 
-        var mutex = new Mutex(true, MutexName, out var createdNew);
-        if (!createdNew)
-        {
-            mutex.Dispose();
-            Shutdown();
-            return;
-        }
-
-        _singleInstance = mutex;
+        AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
 
         try
         {
+            if (!TryBecomeSingleInstance())
+            {
+                Shutdown();
+                return;
+            }
+
             await StartAsync(StartupArguments.Parse(e.Args));
         }
         catch (Exception ex)
         {
+            AppLog.Error("DavBluPC could not be started.", ex);
             MessageBox.Show(
                 $"DavBluPC could not be started.\n\n{ex.Message}", "DavBluPC", MessageBoxButton.OK, MessageBoxImage.Error);
             RequestExit(exitCode: 1);
@@ -68,15 +77,21 @@ internal sealed partial class App : Application
     /// <summary>Runs after <see cref="Application.Shutdown()"/> has closed all windows.</summary>
     protected override void OnExit(ExitEventArgs e)
     {
+        _showDashboardWait?.Unregister(null);
         _tray?.Dispose();
         _hotkey?.Dispose();
 
         // Without the hotkey the user could no longer stop the agents while the server drains its last requests. The
         // low-level input hooks go before the server because this thread is about to block.
         _safety?.Pause("DavBluPC is shutting down");
+        _input?.ReleaseAllHeldInputs();
         _humanActivity?.Dispose();
         StopServer();
 
+        // A request that was already past the pause check may have pressed something in the meantime.
+        _input?.ReleaseAllHeldInputs();
+
+        _showDashboardEvent?.Dispose();
         if (_singleInstance is not null)
         {
             _singleInstance.ReleaseMutex();
@@ -84,6 +99,29 @@ internal sealed partial class App : Application
         }
 
         base.OnExit(e);
+    }
+
+    /// <summary>Returns false if another instance is running already, after asking it to show its dashboard.</summary>
+    private bool TryBecomeSingleInstance()
+    {
+        // Created before the mutex, so that the event always exists once another instance can find the mutex. A signal
+        // that arrives during startup stays pending until this instance starts listening.
+        _showDashboardEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowDashboardEventName);
+
+        var mutex = new Mutex(true, MutexName, out var createdNew);
+        if (createdNew)
+        {
+            _singleInstance = mutex;
+            return true;
+        }
+
+        mutex.Dispose();
+
+        // Windows only lets the running instance come to the front if this one, which the user just started, agrees.
+        const uint ASFW_ANY = unchecked((uint)-1);
+        AllowSetForegroundWindow(ASFW_ANY);
+        _showDashboardEvent.Set();
+        return false;
     }
 
     private async Task StartAsync(StartupArguments arguments)
@@ -102,10 +140,32 @@ internal sealed partial class App : Application
 
         var windows = new WindowsWindowService();
         var automation = new WindowsUiAutomationService(windows);
-        var input = new WindowsInputService();
+        var input = _input = new WindowsInputService();
         var capture = new WindowsScreenCaptureService(windows);
-        var autoStart = new AutoStartSetting(new AutoStartManager(), options);
-        _humanActivity = new HumanActivityMonitor(safety);
+        var autoStartManager = new AutoStartManager();
+        var autoStart = new AutoStartSetting(autoStartManager, options);
+        if (options.AutoStart)
+        {
+            RepairAutoStart(autoStartManager);
+        }
+
+        // Nothing may stay pressed while the agent that would release it is blocked.
+        safety.PauseStateChanged += paused =>
+        {
+            if (paused)
+            {
+                input.ReleaseAllHeldInputs();
+            }
+        };
+
+        try
+        {
+            _humanActivity = new HumanActivityMonitor(safety);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warning("The input hooks could not be installed. Agents will not yield to human input.", ex);
+        }
 
         _server = new DavBluMcpServer(
             options, agents, safety, coordinator, refStore, actionLog, windows, automation, input, capture);
@@ -122,6 +182,13 @@ internal sealed partial class App : Application
         _tray = new TrayIconController(_server, agents, safety, autoStart, _hotkey.HotkeyText);
         _tray.OpenDashboardRequested += _statusWindow.ShowAndActivate;
         _tray.ExitRequested += () => RequestExit();
+
+        _showDashboardWait = ThreadPool.RegisterWaitForSingleObject(
+            _showDashboardEvent!,
+            (_, _) => Dispatcher.BeginInvoke(_statusWindow.ShowAndActivate),
+            state: null,
+            Timeout.Infinite,
+            executeOnlyOnce: false);
 
         if (arguments.ShowDashboard)
         {
@@ -141,13 +208,32 @@ internal sealed partial class App : Application
         try
         {
             await server.StartAsync();
+            tray.Refresh();
         }
         catch (Exception ex)
         {
             // Typically the port is taken. Stay alive so that the user can read the reason in the dashboard.
             var message = $"The MCP server could not be started at {server.EndpointUrl}: {ex.Message}";
+            AppLog.Error(message, ex);
             statusWindow.ServerError = message;
+            tray.Refresh();
             tray.ShowError(message);
+        }
+    }
+
+    /// <summary>The application may have been moved since autostart was enabled, e.g. by installing it.</summary>
+    private static void RepairAutoStart(AutoStartManager autoStart)
+    {
+        try
+        {
+            if (Environment.ProcessPath is { } executablePath)
+            {
+                autoStart.RepairPath(executablePath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            AppLog.Warning("The autostart entry could not be updated.", ex);
         }
     }
 
@@ -184,11 +270,34 @@ internal sealed partial class App : Application
 
     private void AllowWindowsToClose()
     {
+        _overlayWindow?.AllowClose();
         if (_statusWindow is not null)
         {
             _statusWindow.AllowClose = true;
         }
     }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        // Left unhandled, so it arrives at OnUnhandledException as well and ends the process.
+        _loggedException = e.Exception;
+        AppLog.Error("Unhandled exception on the UI thread.", e.Exception);
+    }
+
+    private void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (!ReferenceEquals(e.ExceptionObject, _loggedException))
+        {
+            AppLog.Error("Unhandled exception.", e.ExceptionObject as Exception);
+        }
+
+        // Keys and buttons stay pressed system-wide when the process dies.
+        _input?.ReleaseAllHeldInputs();
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(uint processId);
 
     /// <summary>
     /// Without <c>--show</c> the application starts silently in the tray, since the autostart entry has no arguments.

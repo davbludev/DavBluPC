@@ -8,6 +8,9 @@ namespace DavBluPC.Overlay;
 /// <summary>The "Start with Windows" setting shared by the tray menu and the dashboard.</summary>
 internal sealed class AutoStartSetting(IAutoStartService service, DavBluPcOptions options)
 {
+    /// <summary>Raised after every attempt to change the setting, on the thread that made it.</summary>
+    public event Action? Changed;
+
     public bool IsEnabled => service.IsEnabled;
 
     /// <summary>Applies and persists the setting. Returns an error message, or null on success.</summary>
@@ -32,6 +35,11 @@ internal sealed class AutoStartSetting(IAutoStartService service, DavBluPcOption
             or InvalidOperationException)
         {
             return ex.Message;
+        }
+        finally
+        {
+            // Also after an error, because the registry may have been changed before it occurred.
+            Changed?.Invoke();
         }
     }
 }

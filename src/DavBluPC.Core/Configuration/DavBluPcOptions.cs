@@ -28,10 +28,13 @@ public sealed class DavBluPcOptions
     public int MaxAuditEvents { get; set; } = 250;
 
     [JsonIgnore]
-    public string BaseUrl => $"http://{Host}:{Port}";
+    public string BaseUrl => new UriBuilder("http", Host, Port).Uri.GetLeftPart(UriPartial.Authority);
 
     [JsonIgnore]
     public string McpEndpointUrl => $"{BaseUrl}/mcp";
+
+    [JsonIgnore]
+    public bool LoadedFromMalformedFile { get; private set; }
 
     public static string DefaultConfigPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DavBluPC", "config.json");
@@ -58,15 +61,24 @@ public sealed class DavBluPcOptions
 
             return options;
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or JsonException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return new DavBluPcOptions();
+        }
+        catch (JsonException)
+        {
+            return new DavBluPcOptions { LoadedFromMalformedFile = true };
         }
     }
 
     /// <summary>Writes the options as indented JSON, creating the target directory if needed.</summary>
     public void Save(string? path = null)
     {
+        if (LoadedFromMalformedFile && path is null)
+        {
+            throw new InvalidOperationException(
+                "Refusing to overwrite malformed config.json automatically. Fix or remove the file first.");
+        }
         var fullPath = Path.GetFullPath(path ?? DefaultConfigPath);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
 

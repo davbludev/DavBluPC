@@ -14,7 +14,8 @@ public interface IInputService
         int y,
         MouseButtonKind button = MouseButtonKind.Left,
         int clickCount = 1,
-        bool restoreCursor = true);
+        bool restoreCursor = true,
+        CancellationToken cancellationToken = default);
 
     void MouseDown(int x, int y, MouseButtonKind button = MouseButtonKind.Left);
 
@@ -27,11 +28,12 @@ public interface IInputService
         int toY,
         MouseButtonKind button = MouseButtonKind.Left,
         int durationMs = 250,
-        bool restoreCursor = true);
+        bool restoreCursor = true,
+        CancellationToken cancellationToken = default);
 
     void ScrollMouse(int x, int y, int deltaY, int deltaX = 0, bool restoreCursor = true);
 
-    void TypeText(string text, int delayBetweenCharsMs = 0);
+    void TypeText(string text, int delayBetweenCharsMs = 0, CancellationToken cancellationToken = default);
 
     void PressKey(string key);
 
@@ -40,6 +42,8 @@ public interface IInputService
     void KeyUp(string key);
 
     void Hotkey(IReadOnlyList<string> keys);
+
+    void ReleaseAllHeldInputs();
 
     string? GetClipboardText();
 

@@ -22,6 +22,7 @@ internal sealed class TrayIconController : IDisposable
     private readonly Icon _readyIcon = TrayIconFactory.Create(Color.FromArgb(0x10, 0xB9, 0x81));
     private readonly Icon _activeIcon = TrayIconFactory.Create(Color.FromArgb(0x25, 0x83, 0xFF));
     private readonly Icon _pausedIcon = TrayIconFactory.Create(Color.FromArgb(0xDC, 0x26, 0x26));
+    private readonly Icon _offlineIcon = TrayIconFactory.Create(Color.FromArgb(0x6B, 0x72, 0x80));
 
     private readonly ContextMenuStrip _menu = new();
     private readonly ToolStripMenuItem _statusItem = new() { Enabled = false };
@@ -29,6 +30,7 @@ internal sealed class TrayIconController : IDisposable
     private readonly ToolStripMenuItem _autoStartItem = new("Start with Windows");
     private readonly NotifyIcon _notifyIcon;
 
+    private bool _isErrorBalloon;
     private int _refreshQueued;
     private bool _isDisposed;
 
@@ -71,6 +73,15 @@ internal sealed class TrayIconController : IDisposable
             }
         };
 
+        // The dashboard shows the details of an error.
+        _notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (_isErrorBalloon)
+            {
+                OpenDashboardRequested?.Invoke();
+            }
+        };
+
         Refresh();
         _notifyIcon.Visible = true;
 
@@ -105,30 +116,42 @@ internal sealed class TrayIconController : IDisposable
         _readyIcon.Dispose();
         _activeIcon.Dispose();
         _pausedIcon.Dispose();
+        _offlineIcon.Dispose();
     }
 
-    private void Refresh()
+    /// <summary>
+    /// Updates the icon and texts. Must be called on the UI thread after the server was started, as it does not report
+    /// changes of its state.
+    /// </summary>
+    public void Refresh()
     {
         if (_isDisposed)
         {
             return;
         }
 
+        var isOnline = _server.IsRunning;
         var isPaused = _safety.IsPaused;
         var count = _agents.GetAll().Count;
         var countText = count == 1 ? "1 agent" : $"{count} agents";
         var hotkeySuffix = _hotkeyText is null ? "" : $" ({_hotkeyText})";
 
-        _statusItem.Text = $"DavBluPC — {new Uri(_server.EndpointUrl).Authority} ({countText})";
+        _statusItem.Text =
+            $"DavBluPC — {new Uri(_server.EndpointUrl).Authority} ({(isOnline ? countText : "server offline")})";
         _pauseItem.Text = (isPaused ? "Resume Agents" : "Pause Agents") + hotkeySuffix;
 
-        var icon = isPaused ? _pausedIcon : count > 0 ? _activeIcon : _readyIcon;
+        var icon = !isOnline ? _offlineIcon
+            : isPaused ? _pausedIcon
+            : count > 0 ? _activeIcon
+            : _readyIcon;
         if (!ReferenceEquals(_notifyIcon.Icon, icon))
         {
             _notifyIcon.Icon = icon;
         }
 
-        var tooltip = isPaused ? $"DavBluPC — paused ({countText})" : $"DavBluPC — {countText}";
+        var tooltip = !isOnline ? "DavBluPC — MCP server offline"
+            : isPaused ? $"DavBluPC — paused ({countText})"
+            : $"DavBluPC — {countText}";
         if (_notifyIcon.Text != tooltip)
         {
             _notifyIcon.Text = tooltip;
@@ -175,6 +198,7 @@ internal sealed class TrayIconController : IDisposable
     {
         if (!_isDisposed)
         {
+            _isErrorBalloon = icon == ToolTipIcon.Error;
             _notifyIcon.ShowBalloonTip(BalloonTimeoutMs, "DavBluPC", message, icon);
         }
     }

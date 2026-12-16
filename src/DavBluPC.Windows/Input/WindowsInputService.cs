@@ -9,7 +9,8 @@ namespace DavBluPC.Windows.Input;
 
 /// <summary>
 /// <see cref="IInputService"/> based on <c>SendInput</c>. Every event is tagged with
-/// <see cref="Win32Api.DavBluPcInjectedExtraInfo"/>. Calls are not synchronized with each other.
+/// <see cref="Win32Api.DavBluPcInjectedExtraInfo"/>. Calls are not synchronized with each other, except that
+/// <see cref="ReleaseAllHeldInputs"/> may be called at any time.
 /// </summary>
 public sealed unsafe class WindowsInputService : IInputService
 {
@@ -29,32 +30,49 @@ public sealed unsafe class WindowsInputService : IInputService
     private const int ClipboardAttempts = 20;
     private const int ClipboardRetryMs = 15;
 
+    // Held across SendInput as well, so that the sets always match what Windows was told.
+    private readonly Lock _heldGate = new();
+    private readonly HashSet<(ushort Vk, bool Extended)> _heldKeys = [];
+    private readonly HashSet<MouseButtonKind> _heldButtons = [];
+
     public PointPx GetCursorPosition() =>
         Win32Api.GetCursorPos(out var point) ? new PointPx(point.X, point.Y) : throw new Win32Exception();
 
-    public void MoveMouse(int x, int y) => Send(CreateMove(x, y));
+    /// <exception cref="ArgumentOutOfRangeException">The position is not on any monitor.</exception>
+    public void MoveMouse(int x, int y)
+    {
+        ThrowIfOffScreen(x, y);
+        Send(CreateMove(x, y));
+    }
 
+    /// <exception cref="ArgumentOutOfRangeException">The position is not on any monitor.</exception>
+    /// <exception cref="OperationCanceledException">Canceled; some of the clicks may have been made already.</exception>
     public void ClickMouse(
         int x,
         int y,
         MouseButtonKind button = MouseButtonKind.Left,
         int clickCount = 1,
-        bool restoreCursor = true)
+        bool restoreCursor = true,
+        CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(clickCount, 1);
+        ThrowIfOffScreen(x, y);
         var (down, up) = GetButtonFlags(button);
+        cancellationToken.ThrowIfCancellationRequested();
 
         WithCursorRestored(restoreCursor, () =>
         {
-            MoveMouse(x, y);
-            Thread.Sleep(SettleMs);
+            Send(CreateMove(x, y));
+            Wait(SettleMs, cancellationToken);
 
             for (var i = 0; i < clickCount; i++)
             {
                 if (i > 0)
                 {
-                    Thread.Sleep(BetweenClicksMs);
+                    Wait(BetweenClicksMs, cancellationToken);
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // Repeating the position guards against the user moving the mouse in between.
                 Send(CreateMove(x, y), CreateMouse(down), CreateMouse(up));
@@ -62,12 +80,34 @@ public sealed unsafe class WindowsInputService : IInputService
         });
     }
 
-    public void MouseDown(int x, int y, MouseButtonKind button = MouseButtonKind.Left) =>
-        Send(CreateMove(x, y), CreateMouse(GetButtonFlags(button).Down));
+    /// <exception cref="ArgumentOutOfRangeException">The position is not on any monitor.</exception>
+    public void MouseDown(int x, int y, MouseButtonKind button = MouseButtonKind.Left)
+    {
+        ThrowIfOffScreen(x, y);
+        PressButton(x, y, button);
+    }
 
-    public void MouseUp(int x, int y, MouseButtonKind button = MouseButtonKind.Left) =>
-        Send(CreateMove(x, y), CreateMouse(GetButtonFlags(button).Up));
+    /// <summary>
+    /// Releases the button. Unlike the other methods this accepts any position, limiting it to the virtual screen, so
+    /// that a held button can always be released.
+    /// </summary>
+    public void MouseUp(int x, int y, MouseButtonKind button = MouseButtonKind.Left)
+    {
+        lock (_heldGate)
+        {
+            Send(CreateMove(x, y), CreateMouse(GetButtonFlags(button).Up));
+            _heldButtons.Remove(button);
+        }
+    }
 
+    /// <summary>
+    /// Drags between two positions. The button is released in any case; if the drag is interrupted, that happens
+    /// wherever the cursor is at that moment.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">One of the positions is not on any monitor.</exception>
+    /// <exception cref="OperationCanceledException">
+    /// Canceled, or interrupted by <see cref="ReleaseAllHeldInputs"/>.
+    /// </exception>
     public void DragMouse(
         int fromX,
         int fromY,
@@ -75,19 +115,22 @@ public sealed unsafe class WindowsInputService : IInputService
         int toY,
         MouseButtonKind button = MouseButtonKind.Left,
         int durationMs = 250,
-        bool restoreCursor = true)
+        bool restoreCursor = true,
+        CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(durationMs);
-        var (down, up) = GetButtonFlags(button);
+        ThrowIfOffScreen(fromX, fromY);
+        ThrowIfOffScreen(toX, toY);
+        cancellationToken.ThrowIfCancellationRequested();
 
         WithCursorRestored(restoreCursor, () =>
         {
-            MoveMouse(fromX, fromY);
-            Thread.Sleep(SettleMs);
+            Send(CreateMove(fromX, fromY));
+            Wait(SettleMs, cancellationToken);
             try
             {
-                Send(CreateMove(fromX, fromY), CreateMouse(down));
-                Thread.Sleep(DragHoldMs);
+                PressButton(fromX, fromY, button);
+                Wait(DragHoldMs, cancellationToken);
 
                 var steps = Math.Clamp(durationMs / 12, MinDragSteps, MaxDragSteps);
                 var stopwatch = Stopwatch.StartNew();
@@ -95,35 +138,56 @@ public sealed unsafe class WindowsInputService : IInputService
                 {
                     var t = (double)step / steps;
                     var eased = t * t * (3 - 2 * t);
-                    MoveMouse(
+
+                    // The path may cross areas without a monitor, e.g. between monitors of different heights.
+                    DragStep(
                         (int)Math.Round(fromX + ((double)toX - fromX) * eased),
                         (int)Math.Round(fromY + ((double)toY - fromY) * eased));
 
-                    // Pace against the clock, because Thread.Sleep alone overshoots noticeably at this scale.
+                    // Pace against the clock, because sleeping alone overshoots noticeably at this scale.
                     var remainingMs = (int)(durationMs * t - stopwatch.ElapsedMilliseconds);
                     if (remainingMs > 0)
                     {
-                        Thread.Sleep(remainingMs);
+                        Wait(remainingMs, cancellationToken);
                     }
                 }
 
                 // Let the drop target react to the final position before the button is released.
-                Thread.Sleep(DragHoldMs);
-                MoveMouse(toX, toY);
+                Wait(DragHoldMs, cancellationToken);
+                DragStep(toX, toY);
+                ReleaseButton(button);
             }
             finally
             {
-                Send(CreateMouse(up));
+                // Only still held if something above failed, so do not hide that error behind another one.
+                TryReleaseButton(button);
             }
         });
+
+        void DragStep(int x, int y)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_heldGate)
+            {
+                if (!_heldButtons.Contains(button))
+                {
+                    throw new OperationCanceledException("The drag was interrupted because all held inputs were released.");
+                }
+
+                Send(CreateMove(x, y));
+            }
+        }
     }
 
     /// <summary>
     /// Scrolls at the given position. Deltas are raw wheel units (120 per notch) and limited to 100 notches; positive
     /// values scroll up and to the right.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The position is not on any monitor.</exception>
     public void ScrollMouse(int x, int y, int deltaY, int deltaX = 0, bool restoreCursor = true)
     {
+        ThrowIfOffScreen(x, y);
+
         // Send single notches, because some applications only evaluate the sign of the delta.
         var inputs = new List<Win32Api.INPUT>();
         AddWheel(inputs, Win32Api.MOUSEEVENTF_WHEEL, deltaY);
@@ -135,13 +199,14 @@ public sealed unsafe class WindowsInputService : IInputService
 
         WithCursorRestored(restoreCursor, () =>
         {
-            MoveMouse(x, y);
+            Send(CreateMove(x, y));
             Thread.Sleep(SettleMs);
             Send(CollectionsMarshal.AsSpan(inputs));
         });
     }
 
-    public void TypeText(string text, int delayBetweenCharsMs = 0)
+    /// <exception cref="OperationCanceledException">Canceled; part of the text may have been typed already.</exception>
+    public void TypeText(string text, int delayBetweenCharsMs = 0, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentOutOfRangeException.ThrowIfNegative(delayBetweenCharsMs);
@@ -179,35 +244,36 @@ public sealed unsafe class WindowsInputService : IInputService
 
             if (delayBetweenCharsMs > 0 || batch.Count >= TypeBatchSize)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Send(CollectionsMarshal.AsSpan(batch));
                 batch.Clear();
 
                 // Even without a requested delay, pause between batches so the target can keep up.
                 if (i + 1 < text.Length)
                 {
-                    Thread.Sleep(Math.Max(1, delayBetweenCharsMs));
+                    Wait(Math.Max(1, delayBetweenCharsMs), cancellationToken);
                 }
             }
         }
 
         if (batch.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Send(CollectionsMarshal.AsSpan(batch));
         }
     }
 
     public void PressKey(string key) => Hotkey([key]);
 
-    public void KeyDown(string key)
-    {
-        var (virtualKey, isExtended) = KeyMapper.Map(key);
-        Send(CreateKey(virtualKey, isExtended, keyUp: false));
-    }
+    public void KeyDown(string key) => PressKey(KeyMapper.Map(key));
 
     public void KeyUp(string key)
     {
-        var (virtualKey, isExtended) = KeyMapper.Map(key);
-        Send(CreateKey(virtualKey, isExtended, keyUp: true));
+        var mapped = KeyMapper.Map(key);
+        if (!TryReleaseKey(mapped))
+        {
+            throw CreateSendException();
+        }
     }
 
     public void Hotkey(IReadOnlyList<string> keys)
@@ -219,9 +285,9 @@ public sealed unsafe class WindowsInputService : IInputService
         var pressed = 0;
         try
         {
-            foreach (var (virtualKey, isExtended) in mapped)
+            foreach (var key in mapped)
             {
-                Send(CreateKey(virtualKey, isExtended, keyUp: false));
+                PressKey(key);
                 pressed++;
             }
 
@@ -232,8 +298,27 @@ public sealed unsafe class WindowsInputService : IInputService
             // Release one by one and ignore failures, so that one failure cannot leave the other keys stuck.
             while (pressed > 0)
             {
-                var (virtualKey, isExtended) = mapped[--pressed];
-                TrySend([CreateKey(virtualKey, isExtended, keyUp: true)]);
+                TryReleaseKey(mapped[--pressed]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases everything that is still held down by this service. Never throws; whatever Windows refuses to release,
+    /// e.g. while the desktop is locked, is tried again by the next call.
+    /// </summary>
+    public void ReleaseAllHeldInputs()
+    {
+        lock (_heldGate)
+        {
+            foreach (var button in _heldButtons.ToArray())
+            {
+                TryReleaseButton(button);
+            }
+
+            foreach (var key in _heldKeys.ToArray())
+            {
+                TryReleaseKey(key);
             }
         }
     }
@@ -321,6 +406,90 @@ public sealed unsafe class WindowsInputService : IInputService
             {
                 Win32Api.GlobalFree(handle);
             }
+        }
+    }
+
+    private void PressButton(int x, int y, MouseButtonKind button)
+    {
+        lock (_heldGate)
+        {
+            Send(CreateMove(x, y), CreateMouse(GetButtonFlags(button).Down));
+            _heldButtons.Add(button);
+        }
+    }
+
+    private void ReleaseButton(MouseButtonKind button)
+    {
+        if (!TryReleaseButton(button))
+        {
+            throw CreateSendException();
+        }
+    }
+
+    /// <summary>Releases the button at the current position. Does nothing if it is not held.</summary>
+    private bool TryReleaseButton(MouseButtonKind button)
+    {
+        lock (_heldGate)
+        {
+            if (!_heldButtons.Contains(button))
+            {
+                return true;
+            }
+
+            if (!TrySend([CreateMouse(GetButtonFlags(button).Up)]))
+            {
+                return false;
+            }
+
+            _heldButtons.Remove(button);
+            return true;
+        }
+    }
+
+    private void PressKey((ushort Vk, bool Extended) key)
+    {
+        lock (_heldGate)
+        {
+            Send(CreateKey(key.Vk, key.Extended, keyUp: false));
+            _heldKeys.Add(key);
+        }
+    }
+
+    /// <summary>Releases the key, even if it was not pressed by this service.</summary>
+    private bool TryReleaseKey((ushort Vk, bool Extended) key)
+    {
+        lock (_heldGate)
+        {
+            if (!TrySend([CreateKey(key.Vk, key.Extended, keyUp: true)]))
+            {
+                return false;
+            }
+
+            _heldKeys.Remove(key);
+            return true;
+        }
+    }
+
+    /// <summary>Windows would silently move such a position to the nearest screen edge and thus hit something else.</summary>
+    private static void ThrowIfOffScreen(int x, int y)
+    {
+        if (Win32Api.MonitorFromPoint(new Win32Api.POINT { X = x, Y = y }, Win32Api.MONITOR_DEFAULTTONULL) == 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                paramName: null, $"The position ({x}, {y}) is not on any monitor. Use physical screen coordinates.");
+        }
+    }
+
+    /// <summary>Sleeps, but returns early by throwing when the operation is canceled.</summary>
+    private static void Wait(int milliseconds, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.CanBeCanceled)
+        {
+            Thread.Sleep(milliseconds);
+        }
+        else if (cancellationToken.WaitHandle.WaitOne(milliseconds))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
@@ -443,11 +612,13 @@ public sealed unsafe class WindowsInputService : IInputService
     {
         if (!TrySend(inputs))
         {
-            throw new Win32Exception(
-                Marshal.GetLastPInvokeError(),
-                "Windows rejected the synthetic input. The desktop may be locked or showing a secure prompt.");
+            throw CreateSendException();
         }
     }
+
+    private static Win32Exception CreateSendException() => new(
+        Marshal.GetLastPInvokeError(),
+        "Windows rejected the synthetic input. The desktop may be locked or showing a secure prompt.");
 
     private static bool TrySend(ReadOnlySpan<Win32Api.INPUT> inputs)
     {

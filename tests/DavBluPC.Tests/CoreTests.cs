@@ -57,6 +57,15 @@ public sealed class AgentRegistryTests
     }
 
     [Fact]
+    public void UpdateCursor_FirstPositionStartsAtTheTarget()
+    {
+        Assert.False(_agents.RegisterOrUpdate("a").HasCursorPosition);
+        var moved = _agents.UpdateCursor("a", -80, 50);
+        Assert.True(moved.HasCursorPosition);
+        Assert.Equal((-80d, 50d), (moved.CursorX, moved.CursorY));
+    }
+
+    [Fact]
     public void UpdateCursor_PublishesMoveBadgeHighlightAndEffectTogether()
     {
         _agents.RegisterOrUpdate("a", initialCursor: new PointPx(5, 7));
@@ -371,7 +380,7 @@ public sealed class UiTreeFormatterTests
         var tree = new UiTreeSnapshot(window, root, 2, true, DateTimeOffset.UnixEpoch);
 
         Assert.Equal(
-            "Window \"Editor\" process=editor pid=123 hwnd=0x2A (-10,20 800x600) nodes=2 (truncated)\n" +
+            "Window \"Editor\" process=editor pid=123 hwnd=42 (-10,20 800x600) nodes=2 (truncated)\n" +
             "[e1] Window \"Editor\" focused (-10,20 800x600)\n" +
             "  [e2] CheckBox \"Auto save\" id=\"save\" val=\"yes\" [Toggle,Value] disabled offscreen checked selected (10,20 30x40)",
             UiTreeFormatter.Format(tree));

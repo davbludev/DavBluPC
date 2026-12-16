@@ -8,13 +8,16 @@ namespace DavBluPC.Windows.Windowing;
 
 /// <summary>
 /// Win32 implementation of <see cref="IWindowService"/>. Window bounds are the visible frame, without the invisible
-/// resize borders. The host process must be per-monitor DPI aware for coordinates to be physical pixels.
+/// resize borders. The host process must be per-monitor DPI aware for coordinates to be physical pixels. Changes to
+/// windows are requested asynchronously, because a window that stopped responding would otherwise block the caller.
 /// </summary>
 public sealed unsafe class WindowsWindowService : IWindowService
 {
     private const string OverlayWindowName = "DavBluPC_CursorOverlay";
     private const double DefaultDpi = 96;
     private const int ForegroundTimeoutMs = 200;
+    private const int ShowTimeoutMs = 1000;
+    private const int MoveTimeoutMs = 250;
 
     public IReadOnlyList<MonitorInfo> GetMonitors()
     {
@@ -100,14 +103,14 @@ public sealed unsafe class WindowsWindowService : IWindowService
     public bool FocusWindow(long hwnd)
     {
         var window = Win32Api.GetAncestor((nint)hwnd, Win32Api.GA_ROOT);
-        if (window == 0)
+        if (window == 0 || Win32Api.IsHungAppWindow(window))
         {
             return false;
         }
 
         if (Win32Api.IsIconic(window))
         {
-            Win32Api.ShowWindow(window, Win32Api.SW_RESTORE);
+            Restore(window);
         }
 
         if (IsForeground(window))
@@ -136,11 +139,19 @@ public sealed unsafe class WindowsWindowService : IWindowService
     }
 
     /// <summary>Performs the action and returns whether the window reached the requested state.</summary>
-    /// <remarks>Closing is only requested: the window may still prompt the user or refuse.</remarks>
+    /// <remarks>
+    /// Closing is only requested: the window may still prompt the user or refuse. All other actions fail right away if
+    /// the window is hung, rather than taking effect at some later time.
+    /// </remarks>
     public bool PerformWindowAction(long hwnd, WindowActionKind action)
     {
         var window = (nint)hwnd;
         if (!Win32Api.IsWindow(window))
+        {
+            return false;
+        }
+
+        if (action != WindowActionKind.Close && Win32Api.IsHungAppWindow(window))
         {
             return false;
         }
@@ -151,18 +162,13 @@ public sealed unsafe class WindowsWindowService : IWindowService
                 return FocusWindow(hwnd);
 
             case WindowActionKind.Minimize:
-                Win32Api.ShowWindow(window, Win32Api.SW_MINIMIZE);
-                return Win32Api.IsIconic(window);
+                return Show(window, Win32Api.SW_MINIMIZE, () => Win32Api.IsIconic(window));
 
             case WindowActionKind.Maximize:
-                Win32Api.ShowWindow(window, Win32Api.SW_MAXIMIZE);
-                return Win32Api.IsZoomed(window);
+                return Show(window, Win32Api.SW_MAXIMIZE, () => Win32Api.IsZoomed(window));
 
             case WindowActionKind.Restore:
-                // A minimized window may legitimately come back maximized.
-                var wasMinimized = Win32Api.IsIconic(window);
-                Win32Api.ShowWindow(window, Win32Api.SW_RESTORE);
-                return wasMinimized ? !Win32Api.IsIconic(window) : !Win32Api.IsZoomed(window);
+                return Restore(window);
 
             case WindowActionKind.Close:
                 return Win32Api.PostMessage(window, Win32Api.WM_CLOSE, 0, 0);
@@ -173,10 +179,11 @@ public sealed unsafe class WindowsWindowService : IWindowService
     }
 
     /// <summary>Moves the window so that its visible frame, as reported by this service, has the given bounds.</summary>
+    /// <returns>False if the window is gone, hung or refused. It may still enforce its own size limits.</returns>
     public bool MoveResizeWindow(long hwnd, int x, int y, int width, int height)
     {
         var window = (nint)hwnd;
-        if (width <= 0 || height <= 0 || !Win32Api.IsWindow(window))
+        if (width <= 0 || height <= 0 || !Win32Api.IsWindow(window) || Win32Api.IsHungAppWindow(window))
         {
             return false;
         }
@@ -184,7 +191,10 @@ public sealed unsafe class WindowsWindowService : IWindowService
         // A minimized window may come back maximized, so it can need two steps.
         for (var i = 0; i < 2 && (Win32Api.IsIconic(window) || Win32Api.IsZoomed(window)); i++)
         {
-            Win32Api.ShowWindow(window, Win32Api.SW_RESTORE);
+            if (!Restore(window))
+            {
+                return false;
+            }
         }
 
         // Moving to a monitor with another DPI can make the window rescale itself; the second pass corrects that.
@@ -196,26 +206,27 @@ public sealed unsafe class WindowsWindowService : IWindowService
                 return false;
             }
 
-            // MoveWindow expects the outer rectangle, which includes the invisible resize borders.
+            // SetWindowPos expects the outer rectangle, which includes the invisible resize borders.
             var visible = GetBounds(window);
-            if (!Win32Api.MoveWindow(
+            if (!Win32Api.SetWindowPos(
                     window,
+                    Win32Api.HWND_TOP,
                     x - (visible.X - outer.Left),
                     y - (visible.Y - outer.Top),
                     width + (outer.Right - outer.Left - visible.Width),
                     height + (outer.Bottom - outer.Top - visible.Height),
-                    true))
+                    Win32Api.SWP_ASYNCWINDOWPOS | Win32Api.SWP_NOZORDER | Win32Api.SWP_NOACTIVATE))
             {
                 return false;
             }
 
-            if (GetBounds(window) == requested)
+            if (WaitUntil(() => GetBounds(window) == requested, MoveTimeoutMs))
             {
-                break;
+                return true;
             }
         }
 
-        return true;
+        return !Win32Api.IsHungAppWindow(window);
     }
 
     /// <returns>The process ID, or 0 if an already running process handled the request.</returns>
@@ -288,34 +299,27 @@ public sealed unsafe class WindowsWindowService : IWindowService
         return Win32Api.DwmGetWindowAttribute(hwnd, Win32Api.DWMWA_CLOAKED, &cloaked, sizeof(int)) >= 0 && cloaked != 0;
     }
 
-    private static void ActivateAttachedToForegroundThread(nint window)
+    /// <summary>Requests a show state and returns whether it was reached in time.</summary>
+    private static bool Show(nint window, int command, Func<bool> isReached)
     {
-        // AttachThreadInput requires a message queue, which thread-pool threads do not have by default.
-        Win32Api.PeekMessage(out _, 0, 0, 0, Win32Api.PM_NOREMOVE);
-
-        var currentThread = Win32Api.GetCurrentThreadId();
-        var foregroundThread = Win32Api.GetWindowThreadProcessId(Win32Api.GetForegroundWindow(), out _);
-        var attached = foregroundThread != 0
-            && foregroundThread != currentThread
-            && Win32Api.AttachThreadInput(currentThread, foregroundThread, true);
-        try
-        {
-            Win32Api.BringWindowToTop(window);
-            Win32Api.SetForegroundWindow(window);
-        }
-        finally
-        {
-            if (attached)
-            {
-                Win32Api.AttachThreadInput(currentThread, foregroundThread, false);
-            }
-        }
+        Win32Api.ShowWindowAsync(window, command);
+        return WaitUntil(isReached, ShowTimeoutMs);
     }
 
-    private static bool WaitForForeground(nint window)
+    private static bool Restore(nint window)
     {
-        var deadline = Environment.TickCount64 + ForegroundTimeoutMs;
-        while (!IsForeground(window))
+        // A minimized window may legitimately come back maximized.
+        var wasMinimized = Win32Api.IsIconic(window);
+        return Show(
+            window,
+            Win32Api.SW_RESTORE,
+            () => wasMinimized ? !Win32Api.IsIconic(window) : !Win32Api.IsZoomed(window));
+    }
+
+    private static bool WaitUntil(Func<bool> condition, int timeoutMs)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition())
         {
             if (Environment.TickCount64 >= deadline)
             {
@@ -327,6 +331,46 @@ public sealed unsafe class WindowsWindowService : IWindowService
 
         return true;
     }
+
+    private static void ActivateAttachedToForegroundThread(nint window)
+    {
+        // AttachThreadInput requires a message queue, which thread-pool threads do not have by default.
+        Win32Api.PeekMessage(out _, 0, 0, 0, Win32Api.PM_NOREMOVE);
+
+        var currentThread = Win32Api.GetCurrentThreadId();
+        var foreground = Win32Api.GetForegroundWindow();
+        var foregroundThread = Win32Api.GetWindowThreadProcessId(foreground, out _);
+
+        // Sharing the input queue of a hung thread would make this one hang as well.
+        var attached = foregroundThread != 0
+            && foregroundThread != currentThread
+            && !Win32Api.IsHungAppWindow(foreground)
+            && Win32Api.AttachThreadInput(currentThread, foregroundThread, true);
+        try
+        {
+            Win32Api.SetWindowPos(
+                window,
+                Win32Api.HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                Win32Api.SWP_ASYNCWINDOWPOS
+                    | Win32Api.SWP_NOMOVE
+                    | Win32Api.SWP_NOSIZE
+                    | Win32Api.SWP_NOACTIVATE);
+            Win32Api.SetForegroundWindow(window);
+        }
+        finally
+        {
+            if (attached)
+            {
+                Win32Api.AttachThreadInput(currentThread, foregroundThread, false);
+            }
+        }
+    }
+
+    private static bool WaitForForeground(nint window) => WaitUntil(() => IsForeground(window), ForegroundTimeoutMs);
 
     /// <summary>Also true when the foreground window is a dialog owned by <paramref name="window"/>.</summary>
     private static bool IsForeground(nint window)

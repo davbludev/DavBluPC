@@ -27,6 +27,9 @@ internal sealed partial class StatusWindow : Window
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    // Distance to keep from the edges of the work area.
+    private const double ScreenMargin = 16;
+
     private static readonly Brush RunningBrush = FrozenBrush("#059669");
     private static readonly Brush PausedBrush = FrozenBrush("#DC2626");
     private static readonly Brush OfflineBrush = FrozenBrush("#6B7280");
@@ -72,6 +75,7 @@ internal sealed partial class StatusWindow : Window
         };
         _refreshTimer.Tick += (_, _) => Refresh();
         IsVisibleChanged += OnIsVisibleChanged;
+        _autoStart.Changed += OnAutoStartChanged;
     }
 
     /// <summary>Set when the application exits, so that the window really closes.</summary>
@@ -91,6 +95,11 @@ internal sealed partial class StatusWindow : Window
     /// <summary>Shows the window and brings it to the front.</summary>
     public void ShowAndActivate()
     {
+        if (!IsVisible)
+        {
+            FitToWorkArea();
+        }
+
         Show();
         if (WindowState == WindowState.Minimized)
         {
@@ -123,8 +132,34 @@ internal sealed partial class StatusWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _autoStart.Changed -= OnAutoStartChanged;
         _refreshTimer.Stop();
         base.OnClosed(e);
+    }
+
+    /// <summary>
+    /// Shrinks the window if necessary. On small or highly scaled screens it would otherwise be centered with its title
+    /// bar above the top edge.
+    /// </summary>
+    private void FitToWorkArea()
+    {
+        var workArea = SystemParameters.WorkArea;
+        var maxWidth = Math.Max(1, workArea.Width - 2 * ScreenMargin);
+        var maxHeight = Math.Max(1, workArea.Height - 2 * ScreenMargin);
+
+        // The minimum size takes precedence over the size, so it has to fit as well.
+        MinWidth = Math.Min(MinWidth, maxWidth);
+        MinHeight = Math.Min(MinHeight, maxHeight);
+        Width = Math.Min(Width, maxWidth);
+        Height = Math.Min(Height, maxHeight);
+    }
+
+    /// <summary>Follows changes made in the tray menu while the dashboard is open.</summary>
+    private void OnAutoStartChanged()
+    {
+        _autoStartError = null;
+        AutoStartCheckBox.IsChecked = _autoStart.IsEnabled;
+        RefreshStatus();
     }
 
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -209,9 +244,9 @@ internal sealed partial class StatusWindow : Window
 
     private void OnAutoStartClick(object sender, RoutedEventArgs e)
     {
+        // The checkbox itself is updated by OnAutoStartChanged.
         var error = _autoStart.TrySetEnabled(AutoStartCheckBox.IsChecked == true);
         _autoStartError = error is null ? null : $"Could not change the autostart setting: {error}";
-        AutoStartCheckBox.IsChecked = _autoStart.IsEnabled;
         RefreshStatus();
     }
 
@@ -267,7 +302,9 @@ internal sealed partial class StatusWindow : Window
                 agent.Name,
                 agent.AgentId,
                 agent.ColorHex,
-                string.Create(CultureInfo.InvariantCulture, $"{agent.TargetX:0}, {agent.TargetY:0}"),
+                agent.HasCursorPosition
+                    ? string.Create(CultureInfo.InvariantCulture, $"{agent.TargetX:0}, {agent.TargetY:0}")
+                    : "—",
                 agent.CurrentAction ?? (agent.IsBusy ? "working…" : "idle"),
                 idle.TotalSeconds < 2 ? "just now"
                     : idle.TotalMinutes < 1 ? $"{(int)idle.TotalSeconds}s ago"

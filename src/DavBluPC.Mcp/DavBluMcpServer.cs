@@ -18,6 +18,7 @@ public sealed class DavBluMcpServer : IAsyncDisposable
     private readonly DavBluPcOptions _options;
     private readonly AgentRegistry _agents;
     private readonly SafetyController _safety;
+    private readonly DesktopInput _desktop;
     private readonly McpSessionManager _sessions;
     private readonly McpToolRegistry _tools;
     private readonly IPAddress _address;
@@ -41,12 +42,14 @@ public sealed class DavBluMcpServer : IAsyncDisposable
         _options = options;
         _agents = agents;
         _safety = safety;
-        _sessions = new McpSessionManager(agents, refStore);
+        _sessions = new McpSessionManager(agents, refStore, input);
         _address = IPAddress.TryParse(options.Host, out var ip) && ip.Equals(IPAddress.IPv6Loopback)
             ? IPAddress.IPv6Loopback : IPAddress.Loopback;
         EndpointUrl = new UriBuilder("http", _address.ToString(), options.Port, "/mcp").ToString();
 
         var desktop = new DesktopInput(options, agents, safety, coordinator, refStore, windows, uia, input);
+        _desktop = desktop;
+        _safety.PauseStateChanged += desktop.OnPauseStateChanged;
         _tools = new McpToolRegistry(
         [
             new AgentRegisterTool(agents),
@@ -173,6 +176,7 @@ public sealed class DavBluMcpServer : IAsyncDisposable
         }
         finally
         {
+            if (dispose) _safety.PauseStateChanged -= _desktop.OnPauseStateChanged;
             _lifecycle.Release();
         }
     }

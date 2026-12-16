@@ -19,11 +19,19 @@ Local Windows desktop automation daemon with an **MCP Streamable HTTP** server, 
 
 ## Quick Start
 
-### Build & Run
+### Install Release Build (Recommended)
+
+Publishes self-contained `Release` `win-x64` binaries (`DavBluPC.exe` + `davblupc-bridge.exe`) to `%LOCALAPPDATA%\DavBluPC\app`, creates a Start Menu shortcut, enables Windows autostart, and launches the daemon in the system tray:
 
 ```powershell
-dotnet build DavBluPC.slnx
-dotnet test DavBluPC.slnx
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -EnableAutoStart -CreateStartMenuShortcut -Launch
+```
+
+### Build & Run from Source
+
+```powershell
+dotnet build DavBluPC.slnx -c Release
+dotnet test DavBluPC.slnx -c Release
 ```
 
 Launch with the dashboard open:
@@ -69,7 +77,7 @@ Example MCP config:
 {
   "mcpServers": {
     "davblupc": {
-      "command": "D:/Projects/DavBluPC/src/DavBluPC.StdioBridge/bin/Debug/net10.0/davblupc-bridge.exe",
+      "command": "%LOCALAPPDATA%/DavBluPC/app/davblupc-bridge.exe",
       "args": ["--url", "http://127.0.0.1:17890/mcp"]
     }
   }
