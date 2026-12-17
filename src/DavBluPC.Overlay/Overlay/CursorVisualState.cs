@@ -19,12 +19,14 @@ internal sealed class CursorVisualState
 
     private static readonly TimeSpan HighlightHold = TimeSpan.FromMilliseconds(900);
     private static readonly TimeSpan HighlightFade = TimeSpan.FromMilliseconds(350);
+    private static readonly TimeSpan CursorFadeDuration = TimeSpan.FromMilliseconds(450);
     private static readonly Color FallbackColor = Color.FromRgb(0x3B, 0x82, 0xF6);
 
     private readonly List<AgentCursorEffect> _effects = [];
     private readonly List<RippleFrame> _ripples = [];
     private Guid? _lastEffectId;
     private DateTimeOffset _highlightFadeStart;
+    private bool _hiddenByIdle;
 
     public CursorVisualState(AgentState agent, DateTimeOffset now)
     {
@@ -55,6 +57,9 @@ internal sealed class CursorVisualState
     /// <summary>Opacity of the busy dot, pulsing while the agent is busy.</summary>
     public double BusyPulse { get; private set; } = 1;
 
+    /// <summary>Opacity of the whole cursor. Once idling has faded it to 0, only a cursor update shows it again.</summary>
+    public double CursorOpacity { get; private set; } = 1;
+
     /// <summary>Takes over a newer registry snapshot of the same agent.</summary>
     public void Update(AgentState agent, DateTimeOffset now)
     {
@@ -70,19 +75,39 @@ internal sealed class CursorVisualState
 
         // The registry keeps reporting the last highlight, also for updates that have nothing to do with it (busy flag,
         // keep-alive). Only a cursor update may therefore restart it.
-        var isCursorUpdate = hasNewEffect
+        var isCursorUpdate = agent.CursorVersion != previous.CursorVersion
+            || hasNewEffect
             || agent.HighlightBounds != previous.HighlightBounds
             || (agent.CursorX, agent.CursorY, agent.TargetX, agent.TargetY)
                 != (previous.CursorX, previous.CursorY, previous.TargetX, previous.TargetY);
         if (isCursorUpdate)
         {
+            if (_hiddenByIdle || CursorOpacity <= 0)
+            {
+                // Reappear right at the new target instead of sliding in from where the cursor vanished.
+                RenderX = agent.TargetX;
+                RenderY = agent.TargetY;
+            }
+
+            _hiddenByIdle = false;
+            CursorOpacity = 1;
             ShowHighlight(agent.HighlightBounds, now);
         }
     }
 
-    /// <summary>Advances all animations. Returns false if nothing will change until the next <see cref="Update"/>.</summary>
-    public bool Advance(double dt, DateTimeOffset now)
+    /// <summary>When the cursor will start to fade out, or null if it will not or is already hidden.</summary>
+    public DateTimeOffset? NextIdleFadeUtc(TimeSpan cursorIdleTimeout) =>
+        cursorIdleTimeout <= TimeSpan.Zero || Agent.IsBusy || _hiddenByIdle || CursorOpacity <= 0
+            ? null
+            : Agent.LastActivityUtc + cursorIdleTimeout;
+
+    /// <summary>
+    /// Advances all animations. Returns false if nothing will change until the next <see cref="Update"/> or
+    /// <see cref="NextIdleFadeUtc"/>. A non-positive <paramref name="cursorIdleTimeout"/> never hides the cursor.
+    /// </summary>
+    public bool Advance(double dt, DateTimeOffset now, TimeSpan cursorIdleTimeout)
     {
+        var fadingCursor = AdvanceCursorFade(now, cursorIdleTimeout);
         var moving = AdvancePosition(dt);
         var rippling = AdvanceRipples(now);
         var highlighting = AdvanceHighlight(now);
@@ -91,7 +116,7 @@ internal sealed class CursorVisualState
             ? 0.65 + 0.35 * Math.Cos(now.ToUnixTimeMilliseconds() / 1000.0 % PulsePeriodSeconds / PulsePeriodSeconds * Math.Tau)
             : 1;
 
-        return moving || rippling || highlighting || Agent.IsBusy;
+        return moving || rippling || highlighting || fadingCursor || (!_hiddenByIdle && Agent.IsBusy);
     }
 
     /// <summary>
@@ -148,6 +173,38 @@ internal sealed class CursorVisualState
             // The cursor moved on to something without bounds: let the old highlight fade right away.
             _highlightFadeStart = now;
         }
+    }
+
+    private bool AdvanceCursorFade(DateTimeOffset now, TimeSpan cursorIdleTimeout)
+    {
+        if (_hiddenByIdle)
+        {
+            CursorOpacity = 0;
+            return false;
+        }
+
+        if (cursorIdleTimeout <= TimeSpan.Zero || Agent.IsBusy)
+        {
+            CursorOpacity = 1;
+            return false;
+        }
+
+        var fadeStart = Agent.LastActivityUtc + cursorIdleTimeout;
+        if (now < fadeStart)
+        {
+            CursorOpacity = 1;
+            return false;
+        }
+
+        CursorOpacity = Math.Clamp(1 - (now - fadeStart) / CursorFadeDuration, 0, 1);
+        if (CursorOpacity > 0)
+        {
+            return true;
+        }
+
+        _hiddenByIdle = true;
+        HighlightBounds = null;
+        return false;
     }
 
     private bool AdvancePosition(double dt)

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace DavBluPC.Core.Models;
 
 /// <summary>A short-lived visual effect (e.g. a click ripple) drawn at an agent's cursor.</summary>
@@ -26,4 +28,5 @@ public sealed record AgentState(
     DateTimeOffset LastActivityUtc,
     bool IsBusy,
     AgentCursorEffect? LastEffect,
-    bool HasCursorPosition = true);
+    bool HasCursorPosition = true,
+    [property: JsonIgnore] long CursorVersion = 0);

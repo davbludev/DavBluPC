@@ -45,7 +45,15 @@ public sealed class AgentRegistry
 
                 if (initialCursor is { } cursor)
                 {
-                    state = state with { CursorX = cursor.X, CursorY = cursor.Y, TargetX = cursor.X, TargetY = cursor.Y, HasCursorPosition = true };
+                    state = state with
+                    {
+                        CursorX = cursor.X,
+                        CursorY = cursor.Y,
+                        TargetX = cursor.X,
+                        TargetY = cursor.Y,
+                        HasCursorPosition = true,
+                        CursorVersion = state.CursorVersion + 1,
+                    };
                 }
 
                 entry.State = state;
@@ -133,6 +141,7 @@ public sealed class AgentRegistry
                 LastEffect = effect ?? current.LastEffect,
                 LastActivityUtc = DateTimeOffset.UtcNow,
                 HasCursorPosition = true,
+                CursorVersion = current.CursorVersion + 1,
             };
 
             _agents[agentId].State = state;
@@ -156,9 +165,17 @@ public sealed class AgentRegistry
     /// <summary>Refreshes the agent's last-activity time; unknown agents are ignored.</summary>
     public void Touch(string agentId) => UpdateExisting(agentId, static state => state);
 
-    /// <summary>Removes agents idle for longer than <paramref name="maxIdle"/> and returns how many were removed.</summary>
+    /// <summary>
+    /// Removes agents idle for longer than <paramref name="maxIdle"/> and returns how many were removed. A non-positive
+    /// timeout removes nothing.
+    /// </summary>
     public int PruneStale(TimeSpan maxIdle, DateTimeOffset? nowUtc = null)
     {
+        if (maxIdle <= TimeSpan.Zero)
+        {
+            return 0;
+        }
+
         int removed;
         lock (_gate)
         {
@@ -181,6 +198,44 @@ public sealed class AgentRegistry
         }
 
         return removed;
+    }
+
+    /// <summary>
+    /// Hides the cursors of agents that are not busy and have been idle for longer than <paramref name="maxIdle"/>, and
+    /// returns how many were hidden. The agents stay registered and their last-activity time is left untouched. A
+    /// non-positive timeout hides nothing.
+    /// </summary>
+    public int HideIdleCursors(TimeSpan maxIdle, DateTimeOffset? nowUtc = null)
+    {
+        if (maxIdle <= TimeSpan.Zero)
+        {
+            return 0;
+        }
+
+        var hidden = 0;
+        lock (_gate)
+        {
+            var now = nowUtc ?? DateTimeOffset.UtcNow;
+            foreach (var entry in _agents.Values.Where(
+                e => e.State.HasCursorPosition && !e.State.IsBusy && now - e.State.LastActivityUtc > maxIdle))
+            {
+                entry.State = entry.State with
+                {
+                    HasCursorPosition = false,
+                    HighlightBounds = null,
+                    CurrentAction = null,
+                    LastEffect = null,
+                };
+                hidden++;
+            }
+        }
+
+        if (hidden > 0)
+        {
+            Changed?.Invoke();
+        }
+
+        return hidden;
     }
 
     private void UpdateExisting(string agentId, Func<AgentState, AgentState> update)

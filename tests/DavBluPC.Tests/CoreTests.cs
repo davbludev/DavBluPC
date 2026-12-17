@@ -104,6 +104,52 @@ public sealed class AgentRegistryTests
         Assert.False(_agents.TryGet("idle", out _));
         Assert.Equal(0, _agents.PruneStale(timeout, active.LastActivityUtc + timeout));
     }
+
+    [Fact]
+    public void HideIdleCursors_HidesOnlyIdleNonBusyCursorsWithoutTouchingTheAgent()
+    {
+        var effect = new AgentCursorEffect(Guid.NewGuid(), new PointPx(10, 20), "click", DateTimeOffset.UnixEpoch);
+        var idle = _agents.UpdateCursor("idle", 10, 20, "click", new RectPx(0, 0, 20, 40), effect);
+        _agents.UpdateCursor("busy", 30, 40);
+        _agents.SetBusy("busy", true, "wait");
+        Assert.True(_agents.TryGet("busy", out var busy));
+        Assert.True(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow > busy.LastActivityUtc, TimeSpan.FromSeconds(2)));
+        var active = _agents.UpdateCursor("active", 50, 60);
+        var changes = 0;
+        _agents.Changed += () => changes++;
+        var timeout = TimeSpan.FromSeconds(15);
+        var now = active.LastActivityUtc + timeout;
+
+        Assert.Equal(1, _agents.HideIdleCursors(timeout, now));
+        Assert.Equal(0, _agents.HideIdleCursors(timeout, now));
+
+        Assert.Equal(1, changes);
+        Assert.Equal(
+            [
+                idle with { HasCursorPosition = false, HighlightBounds = null, CurrentAction = null, LastEffect = null },
+                busy, active
+            ],
+            _agents.GetAll());
+
+        var moved = _agents.UpdateCursor("idle", -80, 50);
+        Assert.True(moved.HasCursorPosition);
+        Assert.Equal((-80d, 50d), (moved.CursorX, moved.CursorY));
+        Assert.Equal((-80d, 50d), (moved.TargetX, moved.TargetY));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveIdleTimeouts_DisableCursorHidingAndPruning(int seconds)
+    {
+        var agent = _agents.UpdateCursor("a", 10, 20);
+        var timeout = TimeSpan.FromSeconds(seconds);
+        var now = agent.LastActivityUtc + TimeSpan.FromDays(1);
+
+        Assert.Equal(0, _agents.HideIdleCursors(timeout, now));
+        Assert.Equal(0, _agents.PruneStale(timeout, now));
+        Assert.Equal(agent, Assert.Single(_agents.GetAll()));
+    }
 }
 
 public sealed class SafetyControllerTests
@@ -412,8 +458,9 @@ public sealed class DavBluPcOptionsTests
             {
                 Host = "localhost", Port = 23456, AuthToken = "test-token", AutoStart = true,
                 HumanPriorityMs = 350, RestoreHumanCursor = false, AgentIdleTimeoutSeconds = 42,
-                OverlayFps = 30, MaxAuditEvents = 12
+                CursorIdleTimeoutSeconds = 7, OverlayFps = 30, MaxAuditEvents = 12
             };
+            Assert.Equal(15, new DavBluPcOptions().CursorIdleTimeoutSeconds);
 
             options.Save(path);
             var loaded = DavBluPcOptions.Load(path);

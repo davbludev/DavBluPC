@@ -137,12 +137,16 @@ public sealed class DavBluMcpServer : IAsyncDisposable
 
     private async Task PruneAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                _sessions.PruneStale(TimeSpan.FromSeconds(_options.AgentIdleTimeoutSeconds));
+                // The extra second lets the overlay finish its fade-out before the registry drops the cursor.
+                var cursorIdle = _options.CursorIdleTimeoutSeconds > 0
+                    ? TimeSpan.FromSeconds(_options.CursorIdleTimeoutSeconds) + TimeSpan.FromSeconds(1)
+                    : (TimeSpan?)null;
+                _sessions.PruneStale(TimeSpan.FromSeconds(_options.AgentIdleTimeoutSeconds), cursorIdle);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

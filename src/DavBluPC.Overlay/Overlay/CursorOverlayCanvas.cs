@@ -10,8 +10,8 @@ using DavBluPC.Core.Services;
 namespace DavBluPC.Overlay.Overlay;
 
 /// <summary>
-/// Draws the cursors of all agents and the paused banner. The frame timer only runs while something is animating, so an
-/// idle overlay costs nothing.
+/// Draws the cursors of all agents and the paused banner. The frame timer only runs while something is animating, and a
+/// one-shot timer wakes it up to fade out idle cursors, so an idle overlay costs nothing.
 /// </summary>
 internal sealed class CursorOverlayCanvas : FrameworkElement
 {
@@ -50,6 +50,8 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
     private readonly AgentRegistry _agents;
     private readonly SafetyController _safety;
     private readonly DispatcherTimer _timer;
+    private readonly DispatcherTimer _idleHideTimer;
+    private readonly TimeSpan _cursorIdleTimeout;
     private readonly Dictionary<string, CursorVisualState> _cursorsById = new(StringComparer.Ordinal);
     private readonly List<CursorVisualState> _cursors = [];
 
@@ -75,6 +77,17 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
             Interval = TimeSpan.FromMilliseconds(Math.Max(1, frameMs - 2)),
         };
         _timer.Tick += (_, _) => RenderFrame();
+
+        _cursorIdleTimeout = options.CursorIdleTimeoutSeconds > 0
+            ? TimeSpan.FromSeconds(options.CursorIdleTimeoutSeconds)
+            : TimeSpan.Zero;
+        _idleHideTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
+        _idleHideTimer.Tick += (_, _) =>
+        {
+            _idleHideTimer.Stop();
+            _lastFrame = Stopwatch.GetTimestamp();
+            RenderFrame();
+        };
     }
 
     /// <summary>The hotkey advertised in the paused banner, or null if there is none.</summary>
@@ -133,7 +146,11 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         }
     }
 
-    public void Stop() => _timer.Stop();
+    public void Stop()
+    {
+        _timer.Stop();
+        _idleHideTimer.Stop();
+    }
 
     protected override void OnRender(DrawingContext dc)
     {
@@ -164,25 +181,42 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         var isAnimating = false;
         foreach (var cursor in _cursors)
         {
-            isAnimating |= cursor.Advance(Math.Min(elapsed, MaxFrameSeconds), now);
+            isAnimating |= cursor.Advance(Math.Min(elapsed, MaxFrameSeconds), now, _cursorIdleTimeout);
         }
 
         InvalidateVisual();
 
-        if (isAnimating && !_timer.IsEnabled)
+        if (!isAnimating)
+        {
+            _timer.Stop();
+            ScheduleIdleHide(now);
+            return;
+        }
+
+        _idleHideTimer.Stop();
+        if (!_timer.IsEnabled)
         {
             _timer.Start();
             AnimationStarted?.Invoke();
         }
-        else if (!isAnimating)
+    }
+
+    /// <summary>Wakes the overlay up when the next cursor has been idle for long enough to fade out.</summary>
+    private void ScheduleIdleHide(DateTimeOffset now)
+    {
+        _idleHideTimer.Stop();
+        if (_cursors.Min(cursor => cursor.NextIdleFadeUtc(_cursorIdleTimeout)) is { } deadline)
         {
-            _timer.Stop();
+            // DispatcherTimer only accepts intervals up to int.MaxValue ms; waking up early merely reschedules.
+            _idleHideTimer.Interval = TimeSpan.FromMilliseconds(
+                Math.Clamp((deadline - now).TotalMilliseconds, 1, int.MaxValue));
+            _idleHideTimer.Start();
         }
     }
 
     private void DrawHighlight(DrawingContext dc, CursorVisualState cursor)
     {
-        if (cursor.HighlightBounds is not { } bounds)
+        if (cursor.CursorOpacity <= 0 || cursor.HighlightBounds is not { } bounds)
         {
             return;
         }
@@ -192,7 +226,7 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         rect.Inflate(3 * scale, 3 * scale);
         var radius = 6 * scale;
 
-        dc.PushOpacity(cursor.HighlightOpacity);
+        dc.PushOpacity(cursor.HighlightOpacity * cursor.CursorOpacity);
         dc.DrawRoundedRectangle(Tint(cursor, 0x22), FrozenPen(Tint(cursor, 0x44), 7 * scale), rect, radius, radius);
         dc.DrawRoundedRectangle(null, FrozenPen(cursor.Brush, 2 * scale), rect, radius, radius);
         dc.Pop();
@@ -219,6 +253,17 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
 
     private void DrawCursor(DrawingContext dc, CursorVisualState cursor)
     {
+        if (cursor.CursorOpacity <= 0)
+        {
+            return;
+        }
+
+        var isFading = cursor.CursorOpacity < 1;
+        if (isFading)
+        {
+            dc.PushOpacity(cursor.CursorOpacity);
+        }
+
         var monitor = MonitorAt(cursor.RenderX, cursor.RenderY);
         var scale = VisualScale(monitor);
         var tip = ToLocal(cursor.RenderX, cursor.RenderY);
@@ -235,6 +280,11 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         dc.DrawGeometry(null, PointerOutline, PointerGeometry);
         dc.DrawGeometry(cursor.Brush, null, PointerGeometry);
         dc.Pop();
+
+        if (isFading)
+        {
+            dc.Pop();
+        }
     }
 
     private void DrawLabel(DrawingContext dc, CursorVisualState cursor, Rect monitor)

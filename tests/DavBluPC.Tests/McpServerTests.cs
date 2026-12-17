@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -12,6 +13,7 @@ using DavBluPC.Core.Configuration;
 using DavBluPC.Core.Models;
 using DavBluPC.Core.Services;
 using DavBluPC.Mcp;
+using DavBluPC.Mcp.Protocol;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Logging;
@@ -23,6 +25,8 @@ namespace DavBluPC.Tests;
 public sealed class McpServerTests : IAsyncLifetime
 {
     private const string SessionHeader = "Mcp-Session-Id";
+    private static readonly TimeSpan MaxSessionIdle = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MaxCursorIdle = TimeSpan.FromSeconds(15);
     private readonly DavBluPcOptions _options = new();
     private readonly AgentRegistry _agents = new();
     private readonly SafetyController _safety = new();
@@ -510,6 +514,158 @@ public sealed class McpServerTests : IAsyncLifetime
         using var expiredResponse = await _client.SendAsync(expired);
         Assert.Equal(HttpStatusCode.NotFound, expiredResponse.StatusCode);
     }
+
+    [Fact]
+    public async Task SseStream_DoesNotCountAsAgentActivity()
+    {
+        var session = await OpenSessionAsync();
+        var before = Assert.Single(_agents.GetAll());
+        WaitForClockAfter(before.LastActivityUtc);
+        using var get = new HttpRequestMessage(HttpMethod.Get, "/mcp");
+        get.Headers.Add(SessionHeader, session);
+        get.Headers.Accept.ParseAdd("text/event-stream");
+
+        using var response = await _client.SendAsync(get, HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
+        Assert.Equal(": keepalive", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(before, Assert.Single(_agents.GetAll()));
+    }
+
+    [Fact]
+    public async Task OnlyToolCalls_CountAsAgentActivity()
+    {
+        var session = await OpenSessionAsync();
+        var before = Assert.Single(_agents.GetAll());
+        WaitForClockAfter(before.LastActivityUtc);
+
+        await RpcAsync("ping", new { }, session);
+        await RpcAsync("tools/list", new { }, session);
+        Assert.Equal(before, Assert.Single(_agents.GetAll()));
+
+        await CallToolAsync(session, "list_windows");
+        Assert.True(Assert.Single(_agents.GetAll()).LastActivityUtc > before.LastActivityUtc);
+    }
+
+    [Fact]
+    public void PruneStale_RemovesIdleSessionsWithTheirAgentAndRefsAndReleasesHeldInputs()
+    {
+        var sessions = new McpSessionManager(_agents, _refs, _desktop.Input);
+        var session = sessions.CreateSession("Writer");
+        Assert.True(sessions.TryGetAgentId(session, out var agentId));
+        var stateless = sessions.ResolveStatelessAgentId("stateless", null);
+        _desktop.Uia.GetUiTree(null, 1, 10, false, out var targets);
+        _refs.StoreTargets(agentId, targets);
+        _desktop.ClearCalls();
+        var now = DateTimeOffset.UtcNow;
+
+        sessions.PruneStale(MaxSessionIdle, nowUtc: now + MaxSessionIdle / 2);
+        sessions.PruneStale(TimeSpan.Zero, nowUtc: now + 2 * MaxSessionIdle);
+        Assert.True(sessions.HasSession(session));
+        Assert.True(_agents.TryGet(stateless, out _));
+        Assert.Empty(_desktop.Calls);
+
+        sessions.PruneStale(MaxSessionIdle, nowUtc: now + 2 * MaxSessionIdle);
+
+        Assert.False(sessions.HasSession(session));
+        Assert.False(sessions.TryGetAgentId(session, out _));
+        Assert.Empty(_agents.GetAll());
+        Assert.False(_refs.TryResolve(agentId, "e1", out _));
+        AssertCalls(new ReleaseAllHeldInputs());
+    }
+
+    [Fact]
+    public void PruneStale_KeepsBusyAgentsAliveAndRestartsTheirSessionTimeout()
+    {
+        var sessions = new McpSessionManager(_agents, _refs, _desktop.Input);
+        var session = sessions.CreateSession("Writer");
+        Assert.True(sessions.TryGetAgentId(session, out var agentId));
+        _agents.UpdateCursor(agentId, 10, 20);
+        _agents.SetBusy(agentId, true, "wait_for_window");
+        var later = DateTimeOffset.UtcNow + 2 * MaxSessionIdle;
+
+        sessions.PruneStale(MaxSessionIdle, MaxCursorIdle, later);
+
+        Assert.True(Assert.Single(_agents.GetAll()).HasCursorPosition);
+        _agents.SetBusy(agentId, false);
+        sessions.PruneStale(MaxSessionIdle, nowUtc: later + MaxSessionIdle);
+        Assert.True(sessions.HasSession(session));
+        Assert.Empty(_desktop.Calls);
+
+        sessions.PruneStale(MaxSessionIdle, nowUtc: later + MaxSessionIdle + TimeSpan.FromTicks(1));
+        Assert.False(sessions.HasSession(session));
+        AssertCalls(new ReleaseAllHeldInputs());
+    }
+
+    [Fact]
+    public void PruneStale_HidesIdleCursorButKeepsThePingedSession()
+    {
+        var sessions = new McpSessionManager(_agents, _refs, _desktop.Input);
+        var session = sessions.CreateSession("Writer");
+        Assert.True(sessions.TryGetAgentId(session, out var agentId));
+        var shown = _agents.UpdateCursor(agentId, 10, 20);
+        WaitForClockAfter(shown.LastActivityUtc);
+
+        // What a ping does. Without it, the session would be just past its timeout as well.
+        Assert.True(sessions.TryGetAgentId(session, out _));
+        sessions.PruneStale(MaxSessionIdle, MaxCursorIdle, shown.LastActivityUtc + MaxSessionIdle + TimeSpan.FromTicks(1));
+
+        Assert.True(sessions.HasSession(session));
+        Assert.Equal(shown with { HasCursorPosition = false }, Assert.Single(_agents.GetAll()));
+        Assert.Empty(_desktop.Calls);
+
+        WaitForClockAfter(shown.LastActivityUtc);
+        Assert.True(sessions.TryGetAgentId(session, out _, touchAgent: true));
+        Assert.True(Assert.Single(_agents.GetAll()).LastActivityUtc > shown.LastActivityUtc);
+    }
+
+    [Fact]
+    public void PruneStale_DefersInputReleaseWhileAnotherAgentIsBusyThenReleasesWhenIdle()
+    {
+        var sessions = new McpSessionManager(_agents, _refs, _desktop.Input);
+        var idleSession = sessions.CreateSession("Idle");
+        var busySession = sessions.CreateSession("Busy");
+        Assert.True(sessions.TryGetAgentId(busySession, out var busyAgentId));
+        _agents.SetBusy(busyAgentId, true, "mouse_drag");
+        var later = DateTimeOffset.UtcNow + 2 * MaxSessionIdle;
+
+        sessions.PruneStale(MaxSessionIdle, nowUtc: later);
+
+        Assert.False(sessions.HasSession(idleSession));
+        Assert.True(sessions.HasSession(busySession));
+        Assert.Empty(_desktop.Calls);
+
+        _agents.SetBusy(busyAgentId, false);
+        sessions.PruneStale(MaxSessionIdle, nowUtc: later + TimeSpan.FromSeconds(1));
+
+        Assert.True(sessions.HasSession(busySession));
+        AssertCalls(new ReleaseAllHeldInputs());
+    }
+
+    [Fact]
+    public async Task Reinitialize_ExistingSession_DoesNotTouchAgentActivity()
+    {
+        var session = await OpenSessionAsync();
+        var before = Assert.Single(_agents.GetAll());
+        WaitForClockAfter(before.LastActivityUtc);
+
+        using var request = Post(new
+        {
+            jsonrpc = "2.0",
+            id = 2,
+            method = "initialize",
+            @params = new { protocolVersion = McpEndpointHandler.ProtocolVersion, clientInfo = new { name = "Client" } }
+        }, session);
+        using var response = await _client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(session, response.Headers.GetValues(SessionHeader).Single());
+        Assert.Equal(before, Assert.Single(_agents.GetAll()));
+    }
+
+    /// <summary>Makes any later activity timestamp distinguishable, even on coarse clocks.</summary>
+    private static void WaitForClockAfter(DateTimeOffset time) =>
+        Assert.True(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow > time, TimeSpan.FromSeconds(2)));
 
     private async Task AssertHealthAsync(bool paused, int activeAgents)
     {

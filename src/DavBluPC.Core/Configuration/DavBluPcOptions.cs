@@ -24,6 +24,10 @@ public sealed class DavBluPcOptions
     public int HumanPriorityMs { get; set; } = 1200;
     public bool RestoreHumanCursor { get; set; } = true;
     public int AgentIdleTimeoutSeconds { get; set; } = 300;
+
+    /// <summary>Seconds without agent activity after which its cursor is hidden; zero or less never hides it.</summary>
+    public int CursorIdleTimeoutSeconds { get; set; } = 15;
+
     public int OverlayFps { get; set; } = 60;
     public int MaxAuditEvents { get; set; } = 250;
 

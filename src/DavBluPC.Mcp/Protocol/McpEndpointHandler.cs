@@ -66,7 +66,7 @@ public sealed class McpEndpointHandler(
             return;
         }
 
-        if (HttpMethods.IsGet(request.Method) && sessionId != null && !sessions.TryGetAgentId(sessionId, out _))
+        if (HttpMethods.IsGet(request.Method) && sessionId != null && !sessions.HasSession(sessionId))
         {
             response.StatusCode = StatusCodes.Status404NotFound;
             return;
@@ -103,7 +103,8 @@ public sealed class McpEndpointHandler(
         {
             do
             {
-                if (sessionId != null && !sessions.TryGetAgentId(sessionId, out _)) break;
+                // An open stream alone must not keep the session of a forgotten client alive.
+                if (sessionId != null && !sessions.HasSession(sessionId)) break;
                 await response.WriteAsync(": keepalive\n\n", ct);
                 await response.Body.FlushAsync(ct);
             }
