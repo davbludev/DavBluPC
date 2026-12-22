@@ -30,7 +30,7 @@ internal sealed class ListWindowsTool(IWindowService windows) : SyncTool(Define(
     };
 }
 
-internal sealed class GetUiTreeTool(IUiAutomationService uia, ElementRefStore refs) : SyncTool(Define(
+internal sealed class GetUiTreeTool(IUiAutomationService uia, ElementRefStore refs, AgentRegistry agents) : SyncTool(Define(
     "get_ui_tree", "Primary way to inspect Windows UI — fast, structured, no screenshots needed. " +
     "Omit hwnd for the foreground window. Use returned refs with read_element, click_element or set_element_value.",
     Int("hwnd", required: false), Int("max_depth", 8, 0, 20), Int("max_nodes", 250, 1, 600),
@@ -43,6 +43,11 @@ internal sealed class GetUiTreeTool(IUiAutomationService uia, ElementRefStore re
             Math.Min(600, args.GetInt("max_nodes", 250, min: 1)),
             args.GetBool("include_offscreen", false), out var targets);
         refs.StoreTargets(context.AgentId, targets);
+        if (!snapshot.Window.Bounds.IsEmpty)
+        {
+            agents.ReportActivity(context.AgentId, snapshot.Window.Bounds);
+        }
+
         return McpToolCallResult.Ok(UiTreeFormatter.Format(snapshot));
     }
 }
@@ -56,14 +61,28 @@ internal static class ElementQuery
     ];
 
     public static McpToolCallResult? Find(IUiAutomationService uia, ElementRefStore refs,
-        string agentId, JsonElement? args, int limit)
+        string agentId, JsonElement? args, int limit, out RectPx? firstBounds)
     {
         var nodes = uia.FindElements(args.GetLong("hwnd"), args.GetString("name"),
             args.GetString("control_type"), args.GetString("automation_id"), limit, out var targets);
+        firstBounds = targets.FirstOrDefault(t => !t.Bounds.IsEmpty)?.Bounds;
         if (nodes.Count == 0) return null;
 
         refs.StoreTargets(agentId, targets);
         return McpToolCallResult.Ok(UiTreeFormatter.FormatFlatList(nodes));
+    }
+
+    public static void ReportWindowOrForeground(
+        AgentRegistry agents, IWindowService windows, string agentId, JsonElement? args)
+    {
+        var hwnd = args.GetLong("hwnd");
+        var bounds = hwnd is { } handle
+            ? windows.GetWindowByHandle(handle)?.Bounds
+            : windows.GetForegroundWindow()?.Bounds;
+        if (bounds is { IsEmpty: false } rect)
+        {
+            agents.ReportActivity(agentId, rect);
+        }
     }
 
     public static UiElementTarget Resolve(this ElementRefStore refs, string agentId, JsonElement? args)
@@ -74,23 +93,44 @@ internal static class ElementQuery
     }
 }
 
-internal sealed class FindElementsTool(IUiAutomationService uia, ElementRefStore refs) : SyncTool(Define(
+internal sealed class FindElementsTool(
+    IUiAutomationService uia, ElementRefStore refs, AgentRegistry agents, IWindowService windows) : SyncTool(Define(
     "find_elements", "Find UI elements by name substring, control type or automation ID and return their refs.",
     [.. ElementQuery.Filters(), Int("max_results", 25, 1, ElementRefStore.MaxRefsPerAgent)]))
 {
-    protected override McpToolCallResult Execute(JsonElement? args, ToolExecutionContext context) =>
-        ElementQuery.Find(uia, refs, context.AgentId, args,
-            Math.Min(ElementRefStore.MaxRefsPerAgent, args.GetInt("max_results", 25, min: 1)))
-        ?? McpToolCallResult.Ok("No matching elements.");
+    protected override McpToolCallResult Execute(JsonElement? args, ToolExecutionContext context)
+    {
+        var result = ElementQuery.Find(uia, refs, context.AgentId, args,
+            Math.Min(ElementRefStore.MaxRefsPerAgent, args.GetInt("max_results", 25, min: 1)),
+            out var firstBounds);
+        if (firstBounds is { IsEmpty: false } bounds)
+        {
+            agents.ReportActivity(context.AgentId, bounds);
+        }
+        else
+        {
+            ElementQuery.ReportWindowOrForeground(agents, windows, context.AgentId, args);
+        }
+
+        return result ?? McpToolCallResult.Ok("No matching elements.");
+    }
 }
 
-internal sealed class ReadElementTool(IUiAutomationService uia, ElementRefStore refs) : SyncTool(Define(
+internal sealed class ReadElementTool(IUiAutomationService uia, ElementRefStore refs, AgentRegistry agents) : SyncTool(Define(
     "read_element", "Read the full text or value of a UI element by ref.", Str("ref_id")))
 {
-    protected override McpToolCallResult Execute(JsonElement? args, ToolExecutionContext context) =>
-        uia.ReadElementText(refs.Resolve(context.AgentId, args)) is { } text
+    protected override McpToolCallResult Execute(JsonElement? args, ToolExecutionContext context)
+    {
+        var target = refs.Resolve(context.AgentId, args);
+        if (!target.Bounds.IsEmpty)
+        {
+            agents.ReportActivity(context.AgentId, target.Bounds);
+        }
+
+        return uia.ReadElementText(target) is { } text
             ? McpToolCallResult.Ok(text)
             : McpToolCallResult.Error("Could not read the element. Refresh its ref with get_ui_tree.");
+    }
 }
 
 internal abstract class WaitTool(string name, string description, int intervalMs, params ToolParameter[] filters)
@@ -102,6 +142,8 @@ internal abstract class WaitTool(string name, string description, int intervalMs
     public async Task<McpToolCallResult> ExecuteAsync(JsonElement? arguments, ToolExecutionContext context)
     {
         var timeout = Math.Min(30000, arguments.GetInt("timeout_ms", 5000, min: 0));
+        context.CancellationToken.ThrowIfCancellationRequested();
+        OnStart(arguments, context);
         var timer = Stopwatch.StartNew();
         do
         {
@@ -116,6 +158,8 @@ internal abstract class WaitTool(string name, string description, int intervalMs
 
         return McpToolCallResult.Error($"Timed out after {timeout} ms without a match.");
     }
+
+    protected virtual void OnStart(JsonElement? args, ToolExecutionContext context) { }
 
     protected abstract McpToolCallResult? Poll(JsonElement? args, ToolExecutionContext context);
 }
@@ -137,14 +181,26 @@ internal sealed class WaitForWindowTool(IWindowService windows) : WaitTool(
     }
 }
 
-internal sealed class WaitForElementTool(IUiAutomationService uia, ElementRefStore refs) : WaitTool(
+internal sealed class WaitForElementTool(
+    IUiAutomationService uia, ElementRefStore refs, AgentRegistry agents, IWindowService windows) : WaitTool(
     "wait_for_element", "Wait for a matching UI element and return its ref.", 200, ElementQuery.Filters())
 {
-    protected override McpToolCallResult? Poll(JsonElement? args, ToolExecutionContext context) =>
-        ElementQuery.Find(uia, refs, context.AgentId, args, 1);
+    protected override void OnStart(JsonElement? args, ToolExecutionContext context) =>
+        ElementQuery.ReportWindowOrForeground(agents, windows, context.AgentId, args);
+
+    protected override McpToolCallResult? Poll(JsonElement? args, ToolExecutionContext context)
+    {
+        var result = ElementQuery.Find(uia, refs, context.AgentId, args, 1, out var firstBounds);
+        if (result != null && firstBounds is { IsEmpty: false } bounds)
+        {
+            agents.ReportActivity(context.AgentId, bounds);
+        }
+
+        return result;
+    }
 }
 
-internal sealed class TakeScreenshotTool(IScreenCaptureService capture) : SyncTool(Define(
+internal sealed class TakeScreenshotTool(IScreenCaptureService capture, AgentRegistry agents) : SyncTool(Define(
     "take_screenshot", "Fallback tool ONLY when UI Automation tree is empty or visual inspection " +
     "(canvas/game/image) is required. Prefer get_ui_tree first. Defaults to window with hwnd, otherwise screen. " +
     "Monitor requires monitor_index. Region requires x, y, width and height in physical pixels.",
@@ -168,6 +224,7 @@ internal sealed class TakeScreenshotTool(IScreenCaptureService capture) : SyncTo
         };
 
         var bounds = shot.CaptureBounds;
+        agents.ReportActivity(context.AgentId, bounds, allMonitors: mode == "screen");
         return McpToolCallResult.OkImage(shot.PngBytes, $"{shot.Width}x{shot.Height} PNG, " +
             $"screen origin ({bounds.X}, {bounds.Y}), physical size {bounds.Width}x{bounds.Height}.");
     }

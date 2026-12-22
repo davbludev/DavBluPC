@@ -41,12 +41,14 @@ internal sealed partial class StatusWindow : Window
     private readonly ActionLog _actionLog;
     private readonly DavBluMcpServer _server;
     private readonly AutoStartSetting _autoStart;
+    private readonly MonitorGlowSetting _monitorGlow;
 
     private readonly ObservableCollection<LogRow> _logRows = [];
     private readonly DispatcherTimer _refreshTimer;
     private IReadOnlyList<AgentRow> _agentRows = [];
     private string? _serverError;
     private string? _autoStartError;
+    private string? _monitorGlowError;
 
     public StatusWindow(
         DavBluPcOptions options,
@@ -54,7 +56,8 @@ internal sealed partial class StatusWindow : Window
         SafetyController safety,
         ActionLog actionLog,
         DavBluMcpServer server,
-        AutoStartSetting autoStart)
+        AutoStartSetting autoStart,
+        MonitorGlowSetting monitorGlow)
     {
         _options = options;
         _agents = agents;
@@ -62,6 +65,7 @@ internal sealed partial class StatusWindow : Window
         _actionLog = actionLog;
         _server = server;
         _autoStart = autoStart;
+        _monitorGlow = monitorGlow;
 
         InitializeComponent();
         LogList.ItemsSource = _logRows;
@@ -76,6 +80,7 @@ internal sealed partial class StatusWindow : Window
         _refreshTimer.Tick += (_, _) => Refresh();
         IsVisibleChanged += OnIsVisibleChanged;
         _autoStart.Changed += OnAutoStartChanged;
+        _monitorGlow.Changed += OnMonitorGlowChanged;
     }
 
     /// <summary>Set when the application exits, so that the window really closes.</summary>
@@ -133,6 +138,7 @@ internal sealed partial class StatusWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _autoStart.Changed -= OnAutoStartChanged;
+        _monitorGlow.Changed -= OnMonitorGlowChanged;
         _refreshTimer.Stop();
         base.OnClosed(e);
     }
@@ -162,11 +168,19 @@ internal sealed partial class StatusWindow : Window
         RefreshStatus();
     }
 
+    private void OnMonitorGlowChanged()
+    {
+        _monitorGlowError = null;
+        MonitorGlowCheckBox.IsChecked = _monitorGlow.IsEnabled;
+        RefreshStatus();
+    }
+
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (IsVisible)
         {
             AutoStartCheckBox.IsChecked = _autoStart.IsEnabled;
+            MonitorGlowCheckBox.IsChecked = _monitorGlow.IsEnabled;
             Refresh();
             _refreshTimer.Start();
         }
@@ -193,9 +207,10 @@ internal sealed partial class StatusWindow : Window
         PauseButton.Content = isPaused ? "Resume Agents" : "Pause Agents";
         PauseButton.Background = isPaused ? RunningBrush : PauseActionBrush;
 
-        var message = _autoStartError ?? _serverError;
+        string?[] errors = [_autoStartError, _monitorGlowError, _serverError];
+        var message = string.Join(Environment.NewLine, errors.Where(e => e is not null));
         MessageText.Text = message;
-        MessageText.Visibility = message is null ? Visibility.Collapsed : Visibility.Visible;
+        MessageText.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void RefreshAgents()
@@ -247,6 +262,14 @@ internal sealed partial class StatusWindow : Window
         // The checkbox itself is updated by OnAutoStartChanged.
         var error = _autoStart.TrySetEnabled(AutoStartCheckBox.IsChecked == true);
         _autoStartError = error is null ? null : $"Could not change the autostart setting: {error}";
+        RefreshStatus();
+    }
+
+    private void OnMonitorGlowClick(object sender, RoutedEventArgs e)
+    {
+        // The checkbox itself is updated by OnMonitorGlowChanged.
+        var error = _monitorGlow.TrySetEnabled(MonitorGlowCheckBox.IsChecked == true);
+        _monitorGlowError = error is null ? null : $"Could not change the monitor edge glow setting: {error}";
         RefreshStatus();
     }
 

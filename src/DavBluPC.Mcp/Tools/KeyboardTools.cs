@@ -18,6 +18,8 @@ internal sealed class TypeTextTool(DesktopInput desktop) : IMcpTool
         var delay = arguments.GetInt("delay_ms", 0, min: 0);
         return desktop.RunAsync(context, active =>
         {
+            desktop.ReportForegroundActivity(active);
+            desktop.Check(active);
             desktop.Badge(active, "typing...");
             desktop.Hardware.TypeText(text, delay, active.CancellationToken);
         }, "Text typed.");
@@ -62,7 +64,12 @@ internal sealed class KeyTool(DesktopInput desktop, string name, string descript
     public Task<McpToolCallResult> ExecuteAsync(JsonElement? arguments, ToolExecutionContext context)
     {
         var key = arguments.RequiredString("key");
-        return desktop.RunAsync(context, () => perform(key), $"{name} completed.");
+        return desktop.RunAsync(context, active =>
+        {
+            desktop.ReportForegroundActivity(active);
+            desktop.Check(active);
+            perform(key);
+        }, $"{name} completed.");
     }
 }
 
@@ -79,7 +86,12 @@ internal sealed class HotkeyTool(DesktopInput desktop) : IMcpTool
     public Task<McpToolCallResult> ExecuteAsync(JsonElement? arguments, ToolExecutionContext context)
     {
         var keys = arguments.GetStringArray("keys");
-        return desktop.RunAsync(context, () => desktop.Hardware.Hotkey(keys), "Hotkey pressed.");
+        return desktop.RunAsync(context, active =>
+        {
+            desktop.ReportForegroundActivity(active);
+            desktop.Check(active);
+            desktop.Hardware.Hotkey(keys);
+        }, "Hotkey pressed.");
     }
 }
 

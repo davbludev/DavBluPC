@@ -142,6 +142,41 @@ public sealed class AgentRegistry
                 LastActivityUtc = DateTimeOffset.UtcNow,
                 HasCursorPosition = true,
                 CursorVersion = current.CursorVersion + 1,
+                ActiveBounds = null,
+                ActiveAllMonitors = false,
+                ActivityVersion = current.ActivityVersion + 1,
+            };
+
+            _agents[agentId].State = state;
+        }
+
+        Changed?.Invoke();
+        return state;
+    }
+
+    /// <summary>
+    /// Records non-cursor monitor activity (e.g., keyboard, window, UIA inspection, or screenshot) for an agent,
+    /// registering the agent without a cursor position if it is unknown.
+    /// </summary>
+    public AgentState ReportActivity(string agentId, RectPx? bounds, bool allMonitors = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(agentId);
+
+        RectPx? normalizedBounds = bounds is { IsEmpty: false } b ? b : null;
+
+        AgentState state;
+        lock (_gate)
+        {
+            var current = _agents.TryGetValue(agentId, out var entry)
+                ? entry.State
+                : AddLocked(agentId, name: null, colorHex: null, 0, 0, hasCursorPosition: false);
+
+            state = current with
+            {
+                ActiveBounds = normalizedBounds,
+                ActiveAllMonitors = allMonitors,
+                LastActivityUtc = DateTimeOffset.UtcNow,
+                ActivityVersion = current.ActivityVersion + 1,
             };
 
             _agents[agentId].State = state;
@@ -217,7 +252,9 @@ public sealed class AgentRegistry
         {
             var now = nowUtc ?? DateTimeOffset.UtcNow;
             foreach (var entry in _agents.Values.Where(
-                e => e.State.HasCursorPosition && !e.State.IsBusy && now - e.State.LastActivityUtc > maxIdle))
+                e => (e.State.HasCursorPosition || e.State.ActiveBounds.HasValue || e.State.ActiveAllMonitors)
+                    && !e.State.IsBusy
+                    && now - e.State.LastActivityUtc > maxIdle))
             {
                 entry.State = entry.State with
                 {
@@ -225,6 +262,8 @@ public sealed class AgentRegistry
                     HighlightBounds = null,
                     CurrentAction = null,
                     LastEffect = null,
+                    ActiveBounds = null,
+                    ActiveAllMonitors = false,
                 };
                 hidden++;
             }

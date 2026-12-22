@@ -49,6 +49,41 @@ internal sealed class DesktopInput(
 
     public void Badge(ToolExecutionContext context, string action) => agents.SetBusy(context.AgentId, true, action);
 
+    public void ReportActivity(ToolExecutionContext context, RectPx? bounds, bool allMonitors = false) =>
+        agents.ReportActivity(context.AgentId, bounds, allMonitors);
+
+    public void ReportWindowActivity(ToolExecutionContext context, long hwnd)
+    {
+        if (hwnd != 0 && windows.GetWindowByHandle(hwnd)?.Bounds is { IsEmpty: false } bounds)
+        {
+            agents.ReportActivity(context.AgentId, bounds);
+        }
+    }
+
+    public void ReportForegroundActivity(ToolExecutionContext context)
+    {
+        if (windows.GetForegroundWindow()?.Bounds is { IsEmpty: false } bounds)
+        {
+            agents.ReportActivity(context.AgentId, bounds);
+            return;
+        }
+
+        if (agents.TryGet(context.AgentId, out var state) && state.HasCursorPosition)
+        {
+            agents.ReportActivity(
+                context.AgentId,
+                new RectPx((int)Math.Round(state.TargetX), (int)Math.Round(state.TargetY), 1, 1));
+            return;
+        }
+
+        var monitors = windows.GetMonitors();
+        var target = monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors.FirstOrDefault();
+        if (target is { Bounds.IsEmpty: false })
+        {
+            agents.ReportActivity(context.AgentId, target.Bounds);
+        }
+    }
+
     public void Cursor(ToolExecutionContext context, PointPx point, string action,
         string? effect = null, RectPx? highlight = null)
     {
@@ -120,8 +155,15 @@ internal sealed class DesktopInput(
         Check(context);
         if (result?.Success == true)
         {
-            if ((result.TargetBounds ?? bounds) is { IsEmpty: false } actual)
+            var actualBounds = result.TargetBounds is { IsEmpty: false } rb
+                ? rb
+                : bounds is { IsEmpty: false } b
+                    ? b
+                    : (RectPx?)null;
+            if (actualBounds is { } actual)
                 Cursor(context, actual.Center, badge, ripple ? "click" : null, actual);
+            else if (target.WindowHandle != 0)
+                ReportWindowActivity(context, target.WindowHandle);
             return McpToolCallResult.Ok($"{result.MethodUsed} succeeded. {result.Message}");
         }
 

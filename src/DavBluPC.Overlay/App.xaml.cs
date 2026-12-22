@@ -144,6 +144,7 @@ internal sealed partial class App : Application
         var capture = new WindowsScreenCaptureService(windows);
         var autoStartManager = new AutoStartManager();
         var autoStart = new AutoStartSetting(autoStartManager, options);
+        var monitorGlow = new MonitorGlowSetting(options);
         if (options.AutoStart)
         {
             RepairAutoStart(autoStartManager);
@@ -174,12 +175,12 @@ internal sealed partial class App : Application
         _hotkey = new GlobalHotkeyWindow();
         _hotkey.HotkeyPressed += () => safety.TogglePause("Hotkey");
 
-        _overlayWindow = new CursorOverlayWindow(agents, safety, windows, options) { HotkeyText = _hotkey.HotkeyText };
+        _overlayWindow = new CursorOverlayWindow(agents, safety, windows, options, monitorGlow) { HotkeyText = _hotkey.HotkeyText };
         _overlayWindow.Show();
 
-        _statusWindow = new StatusWindow(options, agents, safety, actionLog, _server, autoStart);
+        _statusWindow = new StatusWindow(options, agents, safety, actionLog, _server, autoStart, monitorGlow);
 
-        _tray = new TrayIconController(_server, agents, safety, autoStart, _hotkey.HotkeyText);
+        _tray = new TrayIconController(_server, agents, safety, autoStart, monitorGlow, _hotkey.HotkeyText);
         _tray.OpenDashboardRequested += _statusWindow.ShowAndActivate;
         _tray.ExitRequested += () => RequestExit();
 

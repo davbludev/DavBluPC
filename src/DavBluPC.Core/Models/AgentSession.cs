@@ -29,4 +29,7 @@ public sealed record AgentState(
     bool IsBusy,
     AgentCursorEffect? LastEffect,
     bool HasCursorPosition = true,
-    [property: JsonIgnore] long CursorVersion = 0);
+    [property: JsonIgnore] long CursorVersion = 0,
+    RectPx? ActiveBounds = null,
+    bool ActiveAllMonitors = false,
+    [property: JsonIgnore] long ActivityVersion = 0);

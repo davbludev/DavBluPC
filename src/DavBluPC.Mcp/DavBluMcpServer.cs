@@ -55,12 +55,12 @@ public sealed class DavBluMcpServer : IAsyncDisposable
             new AgentRegisterTool(agents),
             new AgentStatusTool(agents, safety, windows),
             new ListWindowsTool(windows),
-            new GetUiTreeTool(uia, refStore),
-            new FindElementsTool(uia, refStore),
-            new ReadElementTool(uia, refStore),
+            new GetUiTreeTool(uia, refStore, agents),
+            new FindElementsTool(uia, refStore, agents, windows),
+            new ReadElementTool(uia, refStore, agents),
             new WaitForWindowTool(windows),
-            new WaitForElementTool(uia, refStore),
-            new TakeScreenshotTool(capture),
+            new WaitForElementTool(uia, refStore, agents, windows),
+            new TakeScreenshotTool(capture, agents),
             new MouseMoveTool(desktop),
             new MouseClickTool(desktop),
             new MouseButtonTool(desktop, down: true),
@@ -79,7 +79,7 @@ public sealed class DavBluMcpServer : IAsyncDisposable
             new FocusWindowTool(desktop, windows),
             new WindowActionTool(desktop, windows),
             new MoveResizeWindowTool(desktop, windows),
-            new LaunchAppTool(windows, safety)
+            new LaunchAppTool(windows, safety, desktop)
         ], agents, actionLog);
     }
 

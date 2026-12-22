@@ -28,6 +28,9 @@ public sealed class DavBluPcOptions
     /// <summary>Seconds without agent activity after which its cursor is hidden; zero or less never hides it.</summary>
     public int CursorIdleTimeoutSeconds { get; set; } = 15;
 
+    /// <summary>Whether to render a subtle edge glow around monitors where an agent is actively operating.</summary>
+    public bool ShowMonitorEdgeGlow { get; set; } = true;
+
     public int OverlayFps { get; set; } = 60;
     public int MaxAuditEvents { get; set; } = 250;
 

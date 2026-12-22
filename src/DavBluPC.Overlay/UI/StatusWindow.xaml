@@ -141,14 +141,19 @@
                     FontSize="14"
                     FontWeight="SemiBold"
                     Click="OnPauseClick" />
-            <CheckBox x:Name="AutoStartCheckBox"
-                      DockPanel.Dock="Right"
-                      Margin="0,0,18,0"
-                      VerticalAlignment="Center"
-                      VerticalContentAlignment="Center"
-                      Foreground="#D1D5DB"
-                      Content="Start with Windows"
-                      Click="OnAutoStartClick" />
+            <StackPanel DockPanel.Dock="Right" Margin="0,0,18,0" VerticalAlignment="Center">
+                <CheckBox x:Name="AutoStartCheckBox"
+                          VerticalContentAlignment="Center"
+                          Foreground="#D1D5DB"
+                          Content="Start with Windows"
+                          Click="OnAutoStartClick" />
+                <CheckBox x:Name="MonitorGlowCheckBox"
+                          Margin="0,4,0,0"
+                          VerticalContentAlignment="Center"
+                          Foreground="#D1D5DB"
+                          Content="Monitor edge glow"
+                          Click="OnMonitorGlowClick" />
+            </StackPanel>
             <TextBlock Text="DavBluPC" FontSize="24" FontWeight="Bold" VerticalAlignment="Center" />
             <Border x:Name="StatusPill"
                     Margin="14,2,0,0"

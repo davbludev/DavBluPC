@@ -16,6 +16,7 @@ internal sealed class TrayIconController : IDisposable
     private readonly AgentRegistry _agents;
     private readonly SafetyController _safety;
     private readonly AutoStartSetting _autoStart;
+    private readonly MonitorGlowSetting _monitorGlow;
     private readonly string? _hotkeyText;
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
 
@@ -28,6 +29,7 @@ internal sealed class TrayIconController : IDisposable
     private readonly ToolStripMenuItem _statusItem = new() { Enabled = false };
     private readonly ToolStripMenuItem _pauseItem = new();
     private readonly ToolStripMenuItem _autoStartItem = new("Start with Windows");
+    private readonly ToolStripMenuItem _monitorGlowItem = new("Monitor Edge Glow");
     private readonly NotifyIcon _notifyIcon;
 
     private bool _isErrorBalloon;
@@ -39,16 +41,19 @@ internal sealed class TrayIconController : IDisposable
         AgentRegistry agents,
         SafetyController safety,
         AutoStartSetting autoStart,
+        MonitorGlowSetting monitorGlow,
         string? hotkeyText)
     {
         _server = server;
         _agents = agents;
         _safety = safety;
         _autoStart = autoStart;
+        _monitorGlow = monitorGlow;
         _hotkeyText = hotkeyText;
 
         _pauseItem.Click += (_, _) => _safety.TogglePause("Tray");
         _autoStartItem.Click += (_, _) => ToggleAutoStart();
+        _monitorGlowItem.Click += (_, _) => ToggleMonitorGlow();
 
         _menu.Items.AddRange(
         [
@@ -57,12 +62,17 @@ internal sealed class TrayIconController : IDisposable
             _pauseItem,
             new ToolStripMenuItem("Copy MCP URL", null, (_, _) => CopyUrl()),
             _autoStartItem,
+            _monitorGlowItem,
             new ToolStripSeparator(),
             new ToolStripMenuItem("Exit", null, (_, _) => ExitRequested?.Invoke()),
         ]);
 
-        // The setting can also be changed from the dashboard or in the Windows settings.
-        _menu.Opening += (_, _) => _autoStartItem.Checked = _autoStart.IsEnabled;
+        // Settings can also be changed from the dashboard or in the Windows settings.
+        _menu.Opening += (_, _) =>
+        {
+            _autoStartItem.Checked = _autoStart.IsEnabled;
+            _monitorGlowItem.Checked = _monitorGlow.IsEnabled;
+        };
 
         _notifyIcon = new NotifyIcon { ContextMenuStrip = _menu };
         _notifyIcon.MouseDoubleClick += (_, e) =>
@@ -191,6 +201,14 @@ internal sealed class TrayIconController : IDisposable
         if (_autoStart.TrySetEnabled(!_autoStart.IsEnabled) is { } error)
         {
             ShowError($"Could not change the autostart setting: {error}");
+        }
+    }
+
+    private void ToggleMonitorGlow()
+    {
+        if (_monitorGlow.TrySetEnabled(!_monitorGlow.IsEnabled) is { } error)
+        {
+            ShowError($"Could not change the monitor edge glow setting: {error}");
         }
     }
 

@@ -19,6 +19,7 @@ internal sealed partial class CursorOverlayWindow : Window
     private readonly AgentRegistry _agents;
     private readonly SafetyController _safety;
     private readonly IWindowService _windows;
+    private readonly MonitorGlowSetting _glowSetting;
     private readonly CursorOverlayCanvas _canvas;
 
     private nint _hwnd;
@@ -30,12 +31,14 @@ internal sealed partial class CursorOverlayWindow : Window
         AgentRegistry agents,
         SafetyController safety,
         IWindowService windows,
-        DavBluPcOptions options)
+        DavBluPcOptions options,
+        MonitorGlowSetting glowSetting)
     {
         _agents = agents;
         _safety = safety;
         _windows = windows;
-        _canvas = new CursorOverlayCanvas(agents, safety, options);
+        _glowSetting = glowSetting;
+        _canvas = new CursorOverlayCanvas(agents, safety, options, glowSetting);
 
         InitializeComponent();
         Content = _canvas;
@@ -80,6 +83,7 @@ internal sealed partial class CursorOverlayWindow : Window
 
         _agents.Changed += QueueSync;
         _safety.PauseStateChanged += OnPauseStateChanged;
+        _glowSetting.Changed += QueueSync;
         _canvas.AnimationStarted += BringToTop;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
@@ -106,6 +110,7 @@ internal sealed partial class CursorOverlayWindow : Window
     {
         _agents.Changed -= QueueSync;
         _safety.PauseStateChanged -= OnPauseStateChanged;
+        _glowSetting.Changed -= QueueSync;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _canvas.Stop();
         _hwnd = 0;
@@ -139,6 +144,7 @@ internal sealed partial class CursorOverlayWindow : Window
 
         var fromDevice = PresentationSource.FromVisual(this)?.CompositionTarget?.TransformFromDevice;
         _canvas.SetLayout(_bounds, _windows.GetMonitors(), fromDevice?.M11 ?? 1);
+        QueueSync();
     }
 
     /// <summary>Other topmost windows may have been placed above the overlay in the meantime.</summary>

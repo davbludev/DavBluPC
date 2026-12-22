@@ -150,6 +150,57 @@ public sealed class AgentRegistryTests
         Assert.Equal(0, _agents.PruneStale(timeout, now));
         Assert.Equal(agent, Assert.Single(_agents.GetAll()));
     }
+
+    [Fact]
+    public void ReportActivity_SetsActiveBoundsAndVersionWithoutSettingCursorPosition()
+    {
+        var bounds = new RectPx(-100, 20, 400, 300);
+        var first = _agents.ReportActivity("a", bounds);
+        Assert.False(first.HasCursorPosition);
+        Assert.Equal(bounds, first.ActiveBounds);
+        Assert.False(first.ActiveAllMonitors);
+        Assert.Equal(1, first.ActivityVersion);
+        Assert.Equal((0d, 0d, 0d, 0d), (first.CursorX, first.CursorY, first.TargetX, first.TargetY));
+
+        var all = _agents.ReportActivity("a", new RectPx(50, 60, 70, 80), allMonitors: true);
+        Assert.False(all.HasCursorPosition);
+        Assert.Equal(new RectPx(50, 60, 70, 80), all.ActiveBounds);
+        Assert.True(all.ActiveAllMonitors);
+        Assert.Equal(2, all.ActivityVersion);
+
+        var moved = _agents.UpdateCursor("a", 25, 35, "click");
+        Assert.True(moved.HasCursorPosition);
+        Assert.Null(moved.ActiveBounds);
+        Assert.False(moved.ActiveAllMonitors);
+        Assert.Equal(3, moved.ActivityVersion);
+    }
+
+    [Fact]
+    public void HideIdleCursors_ClearsActiveBoundsAndAllMonitorsWithoutCursorPosition()
+    {
+        var boundsAgent = _agents.ReportActivity("bounds", new RectPx(10, 20, 100, 80));
+        var allAgent = _agents.ReportActivity("all", null, allMonitors: true);
+        var busyAgent = _agents.ReportActivity("busy", new RectPx(0, 0, 50, 50));
+        _agents.SetBusy("busy", true, "working");
+        var timeout = TimeSpan.FromSeconds(15);
+        var now = busyAgent.LastActivityUtc + timeout + TimeSpan.FromSeconds(1);
+
+        Assert.Equal(2, _agents.HideIdleCursors(timeout, now));
+        Assert.Equal(0, _agents.HideIdleCursors(timeout, now));
+
+        Assert.True(_agents.TryGet("bounds", out var boundsAfter));
+        Assert.Null(boundsAfter.ActiveBounds);
+        Assert.False(boundsAfter.ActiveAllMonitors);
+        Assert.Equal(boundsAgent.ActivityVersion, boundsAfter.ActivityVersion);
+
+        Assert.True(_agents.TryGet("all", out var allAfter));
+        Assert.Null(allAfter.ActiveBounds);
+        Assert.False(allAfter.ActiveAllMonitors);
+        Assert.Equal(allAgent.ActivityVersion, allAfter.ActivityVersion);
+
+        Assert.True(_agents.TryGet("busy", out var busyAfter));
+        Assert.Equal(new RectPx(0, 0, 50, 50), busyAfter.ActiveBounds);
+    }
 }
 
 public sealed class SafetyControllerTests
@@ -458,9 +509,10 @@ public sealed class DavBluPcOptionsTests
             {
                 Host = "localhost", Port = 23456, AuthToken = "test-token", AutoStart = true,
                 HumanPriorityMs = 350, RestoreHumanCursor = false, AgentIdleTimeoutSeconds = 42,
-                CursorIdleTimeoutSeconds = 7, OverlayFps = 30, MaxAuditEvents = 12
+                CursorIdleTimeoutSeconds = 7, ShowMonitorEdgeGlow = false, OverlayFps = 30, MaxAuditEvents = 12
             };
             Assert.Equal(15, new DavBluPcOptions().CursorIdleTimeoutSeconds);
+            Assert.True(new DavBluPcOptions().ShowMonitorEdgeGlow);
 
             options.Save(path);
             var loaded = DavBluPcOptions.Load(path);
@@ -480,5 +532,210 @@ public sealed class DavBluPcOptionsTests
         var path = Path.Combine(Path.GetTempPath(), $"DavBluPC.Tests-{Guid.NewGuid():N}.json");
         Assert.Equivalent(new DavBluPcOptions(), DavBluPcOptions.Load(path), strict: true);
         Assert.False(File.Exists(path));
+    }
+}
+
+public sealed class MonitorLocatorTests
+{
+    private static readonly MonitorInfo Left = new(0, "LEFT", false, new RectPx(-1920, 0, 1920, 1080), new RectPx(-1920, 0, 1920, 1040), 1.0);
+    private static readonly MonitorInfo Primary = new(1, "PRIMARY", true, new RectPx(0, 0, 2560, 1440), new RectPx(0, 0, 2560, 1400), 1.25);
+    private static readonly MonitorInfo[] Monitors = [Left, Primary];
+
+    [Fact]
+    public void FindMonitorForPoint_HandlesContainmentNegativeCoordsAndOffscreenNearest()
+    {
+        Assert.Null(MonitorLocator.FindMonitorForPoint([], 0, 0));
+        Assert.Equal(Left, MonitorLocator.FindMonitorForPoint(Monitors, -100, 500));
+        Assert.Equal(Primary, MonitorLocator.FindMonitorForPoint(Monitors, 0, 0));
+        Assert.Equal(Left, MonitorLocator.FindMonitorForPoint(Monitors, -2100, 500));
+        Assert.Equal(Primary, MonitorLocator.FindMonitorForPoint(Monitors, 3000, 1600));
+    }
+
+    [Fact]
+    public void FindMonitorForRect_PrefersLargestIntersectionAndFallsBackToNearestCenter()
+    {
+        Assert.Null(MonitorLocator.FindMonitorForRect([], new RectPx(0, 0, 10, 10)));
+        Assert.Equal(Left, MonitorLocator.FindMonitorForRect(Monitors, new RectPx(-300, 100, 400, 200)));
+        Assert.Equal(Primary, MonitorLocator.FindMonitorForRect(Monitors, new RectPx(-100, 100, 400, 200)));
+        Assert.Equal(Primary, MonitorLocator.FindMonitorForRect(Monitors, new RectPx(4000, 200, 200, 200)));
+        Assert.Equal(Left, MonitorLocator.FindMonitorForRect(Monitors, new RectPx(-50, 100, 0, 0)));
+
+        // Intersection area exceeding int.MaxValue must use 64-bit math.
+        var hugeA = new MonitorInfo(2, "HUGE_A", false, new RectPx(0, 0, 60000, 60000), new RectPx(0, 0, 60000, 60000), 1.0);
+        var hugeB = new MonitorInfo(3, "HUGE_B", false, new RectPx(60000, 0, 60000, 60000), new RectPx(60000, 0, 60000, 60000), 1.0);
+        Assert.Equal(hugeB, MonitorLocator.FindMonitorForRect([hugeA, hugeB], new RectPx(10000, 0, 110000, 60000)));
+    }
+
+    [Fact]
+    public void ResolveAgentMonitors_HandlesAllModesAndEmptyMonitors()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var baseAgent = new AgentState("a", "A", "#3B82F6", 0, 0, -50, 100, null, null, now, now, false, null, HasCursorPosition: false);
+
+        Assert.Empty(MonitorLocator.ResolveAgentMonitors(baseAgent with { ActiveAllMonitors = true }, []));
+        Assert.Empty(MonitorLocator.ResolveAgentMonitors(baseAgent, Monitors));
+        Assert.Equal(Monitors, MonitorLocator.ResolveAgentMonitors(baseAgent with { ActiveAllMonitors = true }, Monitors));
+        Assert.Equal([Primary], MonitorLocator.ResolveAgentMonitors(baseAgent with { ActiveBounds = new RectPx(10, 10, 50, 50) }, Monitors));
+        Assert.Equal([Left], MonitorLocator.ResolveAgentMonitors(baseAgent with { HasCursorPosition = true }, Monitors));
+    }
+}
+
+public sealed class MonitorGlowTrackerTests
+{
+    private static readonly MonitorInfo Left = new(0, "LEFT", false, new RectPx(-1920, 0, 1920, 1080), new RectPx(-1920, 0, 1920, 1040), 1.0);
+    private static readonly MonitorInfo Right = new(1, "RIGHT", true, new RectPx(0, 0, 1920, 1080), new RectPx(0, 0, 1920, 1040), 1.0);
+    private static readonly MonitorInfo[] Monitors = [Left, Right];
+
+    private static AgentState MakeAgent(
+        string id,
+        string colorHex,
+        DateTimeOffset lastActivity,
+        RectPx? activeBounds = null,
+        bool allMonitors = false,
+        bool isBusy = false,
+        long activityVersion = 1) =>
+        new(id, id, colorHex, 0, 0, 0, 0, null, null, DateTimeOffset.UnixEpoch, lastActivity, isBusy, null,
+            HasCursorPosition: false, CursorVersion: 0, ActiveBounds: activeBounds,
+            ActiveAllMonitors: allMonitors, ActivityVersion: activityVersion);
+
+    [Fact]
+    public void Advance_StartsWithDtZeroThenFadesInAndBreathes()
+    {
+        var tracker = new MonitorGlowTracker();
+        var now = DateTimeOffset.UnixEpoch;
+        var agent = MakeAgent("a", "#EF4444", now, activeBounds: new RectPx(100, 100, 200, 200));
+
+        tracker.Sync([agent], Monitors, now);
+        Assert.True(tracker.Advance(0, now, TimeSpan.FromSeconds(15), isPaused: false, enabled: true));
+        Assert.Empty(tracker.ActiveFrames);
+
+        Assert.True(tracker.Advance(0.09, now, TimeSpan.FromSeconds(15), isPaused: false, enabled: true));
+        var mid = Assert.Single(tracker.ActiveFrames);
+        Assert.Equal(Right, mid.Monitor);
+        Assert.Equal(new RgbColor(0xEF, 0x44, 0x44), mid.Color);
+        Assert.InRange(mid.Opacity, 0.45, 0.55);
+
+        Assert.True(tracker.Advance(0.15, now, TimeSpan.FromSeconds(15), isPaused: false, enabled: true));
+        var full = Assert.Single(tracker.ActiveFrames);
+        Assert.Equal(1.0, full.Opacity);
+        Assert.InRange(full.EffectiveOpacity, 0.67, 0.87);
+
+        // Hold pulse reaches trough around half of 2.6s (1.3s total elapsed).
+        Assert.True(tracker.Advance(1.06, now, TimeSpan.FromSeconds(15), isPaused: false, enabled: true));
+        var trough = Assert.Single(tracker.ActiveFrames);
+        Assert.InRange(trough.EffectiveOpacity, 0.66, 0.72);
+
+        // Busy pulse uses 1.8s period and higher amplitude/mean (0.89 +/- 0.11 => [0.78, 1.00]).
+        var busyTracker = new MonitorGlowTracker();
+        var busyAgent = agent with { IsBusy = true };
+        busyTracker.Sync([busyAgent], Monitors, now);
+        Assert.True(busyTracker.Advance(0.25, now, TimeSpan.FromSeconds(15), isPaused: false, enabled: true));
+        Assert.True(busyTracker.Advance(0.65, now, TimeSpan.FromSeconds(15), isPaused: false, enabled: true));
+        var busyTrough = Assert.Single(busyTracker.ActiveFrames);
+        Assert.InRange(busyTrough.EffectiveOpacity, 0.77, 0.80);
+    }
+
+    [Fact]
+    public void Advance_FadesOutAtIdleTimeoutAndPassiveUpdatesDoNotWakeIt()
+    {
+        var tracker = new MonitorGlowTracker();
+        var t0 = DateTimeOffset.UnixEpoch;
+        var timeout = TimeSpan.FromSeconds(15);
+        var agent = MakeAgent("a", "#10B981", t0, activeBounds: new RectPx(100, 100, 200, 200), activityVersion: 1);
+
+        tracker.Sync([agent], Monitors, t0);
+        Assert.True(tracker.Advance(0.25, t0, timeout, isPaused: false, enabled: true));
+        Assert.Equal(t0 + timeout, tracker.NextIdleFadeUtc(timeout));
+
+        // Hit idle deadline: passive SetBusy / Touch after idle must NOT wake the glow.
+        var tIdle = t0 + timeout;
+        Assert.True(tracker.Advance(0.20, tIdle, timeout, isPaused: false, enabled: true));
+        Assert.Null(tracker.NextIdleFadeUtc(timeout));
+        var fading = Assert.Single(tracker.ActiveFrames);
+        Assert.InRange(fading.Opacity, 0.5, 0.6);
+
+        var passiveTouch = agent with { LastActivityUtc = tIdle + TimeSpan.FromMilliseconds(200), IsBusy = true };
+        tracker.Sync([passiveTouch], Monitors, tIdle + TimeSpan.FromMilliseconds(200));
+        Assert.False(tracker.Advance(0.30, tIdle + TimeSpan.FromMilliseconds(500), timeout, isPaused: false, enabled: true));
+        Assert.Empty(tracker.ActiveFrames);
+
+        // New ActivityVersion wakes the glow back up.
+        var activeAgain = passiveTouch with { ActivityVersion = 2 };
+        tracker.Sync([activeAgain], Monitors, tIdle + TimeSpan.FromSeconds(1));
+        Assert.True(tracker.Advance(0.20, tIdle + TimeSpan.FromSeconds(1), timeout, isPaused: false, enabled: true));
+        Assert.Equal(1.0, Assert.Single(tracker.ActiveFrames).Opacity);
+    }
+
+    [Fact]
+    public void Advance_MultiAgentPriorityPrefersBusyThenRecencyThenVersionAndBlendsColor()
+    {
+        var tracker = new MonitorGlowTracker();
+        var t0 = DateTimeOffset.UnixEpoch;
+        var timeout = TimeSpan.FromSeconds(15);
+        var a = MakeAgent("a", "#0000FF", t0, activeBounds: new RectPx(10, 10, 100, 100), isBusy: true, activityVersion: 10);
+        var b = MakeAgent("b", "#FF0000", t0.AddSeconds(2), activeBounds: new RectPx(10, 10, 100, 100), isBusy: false, activityVersion: 1);
+
+        tracker.Sync([a, b], Monitors, t0.AddSeconds(2));
+        tracker.Advance(0.25, t0.AddSeconds(2), timeout, isPaused: false, enabled: true);
+        Assert.Equal(new RgbColor(0x00, 0x00, 0xFF), Assert.Single(tracker.ActiveFrames).Color);
+
+        // Once 'a' is no longer busy, more recent 'b' wins even though 'a' has higher ActivityVersion.
+        tracker.Sync([a with { IsBusy = false }, b], Monitors, t0.AddSeconds(2));
+        tracker.Advance(0.05, t0.AddSeconds(2), timeout, isPaused: false, enabled: true);
+        var blending = Assert.Single(tracker.ActiveFrames).Color;
+        Assert.InRange(blending.R, (byte)1, (byte)254);
+        Assert.InRange(blending.B, (byte)1, (byte)254);
+
+        tracker.Advance(0.5, t0.AddSeconds(2), timeout, isPaused: false, enabled: true);
+        Assert.Equal(new RgbColor(0xFF, 0x00, 0x00), Assert.Single(tracker.ActiveFrames).Color);
+
+        // Equal busy & timestamp: higher ActivityVersion wins.
+        var c = b with { AgentId = "c", ColorHex = "#00FF00", ActivityVersion = 2 };
+        tracker.Sync([a with { IsBusy = false }, b, c], Monitors, t0.AddSeconds(2));
+        tracker.Advance(0.6, t0.AddSeconds(2), timeout, isPaused: false, enabled: true);
+        Assert.Equal(new RgbColor(0x00, 0xFF, 0x00), Assert.Single(tracker.ActiveFrames).Color);
+    }
+
+    [Fact]
+    public void Sync_PassiveUpdateAfterDeadlineBeforeOverdueAdvanceStillExpiresAndReRegisterResets()
+    {
+        var tracker = new MonitorGlowTracker();
+        var t0 = DateTimeOffset.UnixEpoch;
+        var timeout = TimeSpan.FromSeconds(15);
+        var agent = MakeAgent("a", "#10B981", t0, activeBounds: new RectPx(10, 10, 100, 100), activityVersion: 1);
+
+        tracker.Sync([agent], Monitors, t0);
+        Assert.True(tracker.Advance(0.25, t0, timeout, isPaused: false, enabled: true));
+
+        // Passive Touch arrives past deadline before Advance has run for that deadline.
+        var past = t0 + timeout + TimeSpan.FromMilliseconds(50);
+        tracker.Sync([agent with { LastActivityUtc = past }], Monitors, past);
+        Assert.False(tracker.Advance(0.50, past + TimeSpan.FromMilliseconds(500), timeout, isPaused: false, enabled: true));
+        Assert.Empty(tracker.ActiveFrames);
+
+        // Removing and re-registering the same AgentId (new ConnectedAtUtc) resets HiddenByIdle even with same version.
+        var reregistered = agent with { ConnectedAtUtc = past.AddSeconds(1), LastActivityUtc = past.AddSeconds(1) };
+        tracker.Sync([reregistered], Monitors, past.AddSeconds(1));
+        Assert.True(tracker.Advance(0.20, past.AddSeconds(1), timeout, isPaused: false, enabled: true));
+        Assert.Equal(1.0, Assert.Single(tracker.ActiveFrames).Opacity);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Advance_PausedOrDisabledFadesOutAndReturnsFalse(bool isPaused, bool enabled)
+    {
+        var tracker = new MonitorGlowTracker();
+        var t0 = DateTimeOffset.UnixEpoch;
+        var agent = MakeAgent("a", "#3B82F6", t0, allMonitors: true);
+        tracker.Sync([agent], Monitors, t0);
+        tracker.Advance(0.25, t0, TimeSpan.FromSeconds(15), isPaused: false, enabled: true);
+        Assert.Equal(2, tracker.ActiveFrames.Count);
+
+        Assert.True(tracker.Advance(0.20, t0, TimeSpan.FromSeconds(15), isPaused, enabled));
+        Assert.All(tracker.ActiveFrames, frame => Assert.InRange(frame.Opacity, 0.5, 0.6));
+
+        Assert.False(tracker.Advance(0.30, t0, TimeSpan.FromSeconds(15), isPaused, enabled));
+        Assert.Empty(tracker.ActiveFrames);
     }
 }

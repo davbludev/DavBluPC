@@ -49,6 +49,11 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
 
     private readonly AgentRegistry _agents;
     private readonly SafetyController _safety;
+    private readonly MonitorGlowSetting _glowSetting;
+    private readonly MonitorGlowTracker _monitorGlow = new();
+    private readonly MonitorEdgeGlowRenderer _monitorGlowRenderer = new();
+    private readonly Func<RectPx, Rect> _toLocalRect;
+    private readonly Func<MonitorInfo?, double> _visualScale;
     private readonly DispatcherTimer _timer;
     private readonly DispatcherTimer _idleHideTimer;
     private readonly TimeSpan _cursorIdleTimeout;
@@ -61,10 +66,17 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
     private double _pixelsPerDip = 1;
     private long _lastFrame = Stopwatch.GetTimestamp();
 
-    public CursorOverlayCanvas(AgentRegistry agents, SafetyController safety, DavBluPcOptions options)
+    public CursorOverlayCanvas(
+        AgentRegistry agents,
+        SafetyController safety,
+        DavBluPcOptions options,
+        MonitorGlowSetting glowSetting)
     {
         _agents = agents;
         _safety = safety;
+        _glowSetting = glowSetting;
+        _toLocalRect = ToLocal;
+        _visualScale = VisualScale;
 
         IsHitTestVisible = false;
         Focusable = false;
@@ -111,8 +123,11 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
     {
         var now = DateTimeOffset.UtcNow;
 
+        var allAgents = _agents.GetAll();
+        _monitorGlow.Sync(allAgents, _monitors, now);
+
         // Agents without a position have not used their cursor yet. Showing them would stack them all at (0, 0).
-        var snapshot = _agents.GetAll().Where(agent => agent.HasCursorPosition).ToArray();
+        var snapshot = allAgents.Where(agent => agent.HasCursorPosition).ToArray();
 
         _cursors.Clear();
         foreach (var agent in snapshot)
@@ -154,6 +169,9 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
+        // Monitor edge glow sits beneath highlights, ripples, cursors, and the paused banner.
+        _monitorGlowRenderer.Draw(dc, _monitorGlow.ActiveFrames, _toLocalRect, _visualScale, _dipsPerPixel, _pixelsPerDip);
+
         // Highlights and ripples first, so that they never cover another agent's pointer or label.
         foreach (var cursor in _cursors)
         {
@@ -178,11 +196,14 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         _lastFrame = Stopwatch.GetTimestamp();
 
         var now = DateTimeOffset.UtcNow;
+        var clampedDt = Math.Min(elapsed, MaxFrameSeconds);
         var isAnimating = false;
         foreach (var cursor in _cursors)
         {
-            isAnimating |= cursor.Advance(Math.Min(elapsed, MaxFrameSeconds), now, _cursorIdleTimeout);
+            isAnimating |= cursor.Advance(clampedDt, now, _cursorIdleTimeout);
         }
+
+        isAnimating |= _monitorGlow.Advance(clampedDt, now, _cursorIdleTimeout, _safety.IsPaused, _glowSetting.IsEnabled);
 
         InvalidateVisual();
 
@@ -201,15 +222,24 @@ internal sealed class CursorOverlayCanvas : FrameworkElement
         }
     }
 
-    /// <summary>Wakes the overlay up when the next cursor has been idle for long enough to fade out.</summary>
+    /// <summary>Wakes the overlay up when the next cursor or monitor glow has been idle for long enough to fade out.</summary>
     private void ScheduleIdleHide(DateTimeOffset now)
     {
         _idleHideTimer.Stop();
-        if (_cursors.Min(cursor => cursor.NextIdleFadeUtc(_cursorIdleTimeout)) is { } deadline)
+        var cursorDeadline = _cursors.Min(cursor => cursor.NextIdleFadeUtc(_cursorIdleTimeout));
+        var glowDeadline = _monitorGlow.NextIdleFadeUtc(_cursorIdleTimeout);
+        DateTimeOffset? deadline = (cursorDeadline, glowDeadline) switch
+        {
+            (null, null) => null,
+            (not null, null) => cursorDeadline,
+            (null, not null) => glowDeadline,
+            (not null, not null) => cursorDeadline < glowDeadline ? cursorDeadline : glowDeadline,
+        };
+        if (deadline is { } wakeUtc)
         {
             // DispatcherTimer only accepts intervals up to int.MaxValue ms; waking up early merely reschedules.
             _idleHideTimer.Interval = TimeSpan.FromMilliseconds(
-                Math.Clamp((deadline - now).TotalMilliseconds, 1, int.MaxValue));
+                Math.Clamp((wakeUtc - now).TotalMilliseconds, 1, int.MaxValue));
             _idleHideTimer.Start();
         }
     }

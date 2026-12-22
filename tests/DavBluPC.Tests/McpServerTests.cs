@@ -422,7 +422,14 @@ public sealed class McpServerTests : IAsyncLifetime
         var error = await CallToolAsync(session, tool, JsonSerializer.Deserialize<JsonElement>(json), expectError: true);
 
         Assert.Contains("paused", ReadText(error), StringComparison.OrdinalIgnoreCase);
-        AssertCalls(new ReleaseAllHeldInputs());
+        if (tool == "type_text")
+        {
+            AssertCalls(new GetForegroundWindow(), new ReleaseAllHeldInputs());
+        }
+        else
+        {
+            AssertCalls(new ReleaseAllHeldInputs());
+        }
         Assert.Null(Assert.Single(_agents.GetAll()).LastEffect);
     }
 
@@ -661,6 +668,142 @@ public sealed class McpServerTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(session, response.Headers.GetValues(SessionHeader).Single());
         Assert.Equal(before, Assert.Single(_agents.GetAll()));
+    }
+
+    [Fact]
+    public async Task TakeScreenshot_ReportsAllMonitorsForScreenAndBoundsOtherwise()
+    {
+        var session = await OpenSessionAsync();
+        await CallToolAsync(session, "take_screenshot", new { mode = "screen" });
+        var screen = Assert.Single(_agents.GetAll());
+        Assert.True(screen.ActiveAllMonitors);
+        Assert.Equal(_desktop.Capture.Screenshot.CaptureBounds, screen.ActiveBounds);
+        Assert.False(screen.HasCursorPosition);
+        Assert.Equal(1, screen.ActivityVersion);
+
+        await CallToolAsync(session, "take_screenshot", new { mode = "window", hwnd = 42 });
+        var window = Assert.Single(_agents.GetAll());
+        Assert.False(window.ActiveAllMonitors);
+        Assert.Equal(_desktop.Capture.Screenshot.CaptureBounds, window.ActiveBounds);
+        Assert.False(window.HasCursorPosition);
+        Assert.Equal(2, window.ActivityVersion);
+
+        await CallToolAsync(session, "take_screenshot", new { mode = "monitor", monitor_index = 0 });
+        var monitor = Assert.Single(_agents.GetAll());
+        Assert.False(monitor.ActiveAllMonitors);
+        Assert.Equal(_desktop.Capture.Screenshot.CaptureBounds, monitor.ActiveBounds);
+        Assert.Equal(3, monitor.ActivityVersion);
+
+        await CallToolAsync(session, "take_screenshot", new { mode = "region", x = 10, y = 20, width = 100, height = 80 });
+        var region = Assert.Single(_agents.GetAll());
+        Assert.False(region.ActiveAllMonitors);
+        Assert.Equal(_desktop.Capture.Screenshot.CaptureBounds, region.ActiveBounds);
+        Assert.Equal(4, region.ActivityVersion);
+    }
+
+    [Theory]
+    [InlineData("minimize")]
+    [InlineData("close")]
+    public async Task WindowAction_MinimizeAndCloseCaptureBoundsBeforeAction(string action)
+    {
+        var session = await OpenSessionAsync();
+        await CallToolAsync(session, "window_action", new { hwnd = 42, action });
+
+        var expectedAction = action == "minimize" ? WindowActionKind.Minimize : WindowActionKind.Close;
+        AssertCalls(new GetWindowByHandle(42), new PerformWindowAction(42, expectedAction));
+        Assert.Equal(_desktop.Windows.Window.Bounds, Assert.Single(_agents.GetAll()).ActiveBounds);
+    }
+
+    [Fact]
+    public async Task ClickElement_EmptyResultTargetBoundsFallsBackToRefreshedBounds()
+    {
+        var (session, button) = await OpenWithTargetAsync("e1");
+        _desktop.Uia.InvokeResult = new(true, "Invoke", "Activated", TargetBounds: new RectPx(0, 0, 0, 0));
+        _desktop.ClearCalls();
+
+        await CallToolAsync(session, "click_element", new { ref_id = "e1", mode = "uia" });
+
+        AssertClickCursor(button.Bounds);
+        Assert.True(Assert.Single(_agents.GetAll()).ActivityVersion > 0);
+        AssertCalls(new RefreshBounds(button), new InvokeElement(button));
+    }
+
+    [Theory]
+    [InlineData("get_ui_tree", "{}")]
+    [InlineData("find_elements", """{"name":"Save"}""")]
+    [InlineData("find_elements", """{"name":"Missing","hwnd":42}""")]
+    [InlineData("find_elements", """{"name":"Missing"}""")]
+    [InlineData("wait_for_element", """{"name":"Save","timeout_ms":100}""")]
+    [InlineData("wait_for_element", """{"name":"Missing","timeout_ms":0}""")]
+    [InlineData("type_text", """{"text":"hello"}""")]
+    [InlineData("press_key", """{"key":"enter"}""")]
+    [InlineData("key_down", """{"key":"shift"}""")]
+    [InlineData("key_up", """{"key":"shift"}""")]
+    [InlineData("hotkey", """{"keys":["ctrl","c"]}""")]
+    [InlineData("focus_window", """{"hwnd":42}""")]
+    [InlineData("window_action", """{"hwnd":42,"action":"focus"}""")]
+    [InlineData("window_action", """{"hwnd":42,"action":"minimize"}""")]
+    [InlineData("window_action", """{"hwnd":42,"action":"maximize"}""")]
+    [InlineData("window_action", """{"hwnd":42,"action":"restore"}""")]
+    [InlineData("window_action", """{"hwnd":42,"action":"close"}""")]
+    [InlineData("move_resize_window", """{"hwnd":42,"x":5,"y":15,"width":400,"height":300}""")]
+    [InlineData("launch_app", """{"file_name":"editor.exe"}""")]
+    public async Task IncludedNonCursorTools_ReportActivityWithoutMovingCursor(string tool, string json)
+    {
+        var session = await OpenSessionAsync();
+        var expectError = tool == "wait_for_element" && json.Contains("Missing", StringComparison.Ordinal);
+
+        await CallToolAsync(session, tool, JsonSerializer.Deserialize<JsonElement>(json), expectError);
+
+        var agent = Assert.Single(_agents.GetAll());
+        Assert.False(agent.HasCursorPosition);
+        Assert.False(agent.ActiveAllMonitors);
+        Assert.True(agent.ActivityVersion > 0, $"{tool} should increment ActivityVersion.");
+        var expectedBounds = tool switch
+        {
+            "find_elements" when json.Contains("Save", StringComparison.Ordinal) => _desktop.Uia.Button.Bounds,
+            "wait_for_element" when json.Contains("Save", StringComparison.Ordinal) => _desktop.Uia.Button.Bounds,
+            "move_resize_window" => new RectPx(5, 15, 400, 300),
+            _ => _desktop.Windows.Window.Bounds,
+        };
+        Assert.Equal(expectedBounds, agent.ActiveBounds);
+    }
+
+    [Fact]
+    public async Task ReadElement_ReportsElementBoundsWithoutMovingCursor()
+    {
+        var (session, button) = await OpenWithTargetAsync("e1");
+        var beforeVersion = Assert.Single(_agents.GetAll()).ActivityVersion;
+
+        await CallToolAsync(session, "read_element", new { ref_id = "e1" });
+
+        var agent = Assert.Single(_agents.GetAll());
+        Assert.False(agent.HasCursorPosition);
+        Assert.Equal(button.Bounds, agent.ActiveBounds);
+        Assert.False(agent.ActiveAllMonitors);
+        Assert.Equal(beforeVersion + 1, agent.ActivityVersion);
+    }
+
+    [Theory]
+    [InlineData("agent_register", """{"name":"Named"}""")]
+    [InlineData("agent_status", "{}")]
+    [InlineData("list_windows", "{}")]
+    [InlineData("wait_for_window", """{"title_contains":"Editor","timeout_ms":100}""")]
+    [InlineData("clipboard_get", "{}")]
+    [InlineData("clipboard_set", """{"text":"abc"}""")]
+    public async Task ExcludedTools_DoNotTriggerMonitorGlowActivity(string tool, string json)
+    {
+        var session = await OpenSessionAsync();
+        await CallToolAsync(session, "get_ui_tree");
+        var before = Assert.Single(_agents.GetAll());
+
+        await CallToolAsync(session, tool, JsonSerializer.Deserialize<JsonElement>(json));
+
+        var agent = Assert.Single(_agents.GetAll());
+        Assert.Equal(before.ActivityVersion, agent.ActivityVersion);
+        Assert.Equal(before.ActiveBounds, agent.ActiveBounds);
+        Assert.Equal(before.ActiveAllMonitors, agent.ActiveAllMonitors);
+        Assert.False(agent.HasCursorPosition);
     }
 
     /// <summary>Makes any later activity timestamp distinguishable, even on coarse clocks.</summary>
